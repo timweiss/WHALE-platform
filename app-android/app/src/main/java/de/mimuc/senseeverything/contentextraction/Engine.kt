@@ -2,6 +2,7 @@ package de.mimuc.senseeverything.contentextraction
 
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
@@ -22,7 +23,9 @@ class EngineCall(
     val decodeTokens: Int? = null,
     val prefillTokensPerSecond: Double? = null,
     val decodeTokensPerSecond: Double? = null,
-    val timeToFirstTokenSeconds: Double? = null
+    val timeToFirstTokenSeconds: Double? = null,
+    /** true when answered via a cloned prefilled-prefix conversation instead of a fresh full prompt */
+    val prefixCached: Boolean = false
 )
 
 interface ExtractionEngine : AutoCloseable {
@@ -31,6 +34,16 @@ interface ExtractionEngine : AutoCloseable {
 
     /** One user message, answered under [RESPONSE_SCHEMA_JSON]. Blocking. */
     fun generate(prompt: String): EngineCall
+
+    /**
+     * Same call split into a reusable static [prefix] (rules + format + app hints) and the
+     * per-segment [userMessage]. Implementations that support KV-cache cloning prefill [prefix]
+     * once and clone it per call; others fall back to [generate] with the combined prompt.
+     */
+    fun generate(prefix: String, userMessage: String): EngineCall = generate("$prefix\n$userMessage")
+
+    /** Non-null if prefix caching failed on this device/backend and the engine fell back to full prompts. */
+    val prefixCacheError: String? get() = null
 
     /** Ends a running [generate] early; from any thread. */
     fun cancel()
@@ -100,31 +113,98 @@ class LiteRtExtractionEngine private constructor(
     @Volatile
     private var cancelled = false
 
+    // At most one prefilled prefix conversation is held at a time to bound KV-cache RAM.
+    private var cachedPrefixKey: String? = null
+    private var cachedPrefix: Conversation? = null
+    private var prefixCacheDisabled = false
+
+    @Volatile
+    override var prefixCacheError: String? = null
+        private set
+
+    override fun generate(prefix: String, userMessage: String): EngineCall {
+        val start = System.nanoTime()
+        fun elapsed() = (System.nanoTime() - start) / 1_000_000
+        if (cancelled) return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+        if (prefix.isEmpty() || prefixCacheDisabled) {
+            return generate(if (prefix.isEmpty()) userMessage else "$prefix\n$userMessage")
+        }
+
+        val cloned = try {
+            val base = ensurePrefixConversation(prefix)
+                ?: return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+            base.clone()
+        } catch (e: Exception) {
+            if (cancelled) return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+            // Prefix prefill or KV-cache cloning unsupported on this backend/device: fall back cleanly.
+            prefixCacheError = "${e.javaClass.simpleName}: ${e.message}"
+            prefixCacheDisabled = true
+            clearPrefixCache()
+            return generate("$prefix\n$userMessage")
+        }
+
+        return runOnConversation(cloned, userMessage, start, prefixCached = true)
+    }
+
     override fun generate(prompt: String): EngineCall {
         val start = System.nanoTime()
         fun elapsed() = (System.nanoTime() - start) / 1_000_000
         if (cancelled) return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+        val conversation = try {
+            engine.createConversation(baseConversationConfig())
+        } catch (e: Exception) {
+            return EngineCall(rawOutput = null, error = "${e.javaClass.simpleName}: ${e.message}", wallMs = elapsed())
+        }
+        return runOnConversation(conversation, prompt, start, prefixCached = false)
+    }
+
+    private fun baseConversationConfig(systemInstruction: Contents? = null, prefillPreface: Boolean = false) =
+        ConversationConfig(
+            systemInstruction = systemInstruction,
+            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+            prefillPrefaceOnInit = prefillPreface,
+            maxOutputToken = MAX_OUTPUT_TOKENS,
+            thinkingConfig = ThinkingConfig(enableThinking = false),
+            enableResponseFormat = true
+        )
+
+    private fun ensurePrefixConversation(prefix: String): Conversation? {
+        if (cachedPrefix != null && cachedPrefixKey == prefix) return cachedPrefix
+        clearPrefixCache()
+        if (cancelled) return null
+        val conv = engine.createConversation(
+            baseConversationConfig(systemInstruction = Contents.of(prefix), prefillPreface = true)
+        )
+        if (cancelled) {
+            runCatching { conv.close() }
+            return null
+        }
+        cachedPrefix = conv
+        cachedPrefixKey = prefix
+        return conv
+    }
+
+    private fun runOnConversation(
+        conversation: Conversation,
+        messageText: String,
+        startNano: Long,
+        prefixCached: Boolean
+    ): EngineCall {
+        fun elapsed() = (System.nanoTime() - startNano) / 1_000_000
         return try {
-            engine.createConversation(
-                ConversationConfig(
-                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-                    maxOutputToken = MAX_OUTPUT_TOKENS,
-                    thinkingConfig = ThinkingConfig(enableThinking = false),
-                    enableResponseFormat = true
-                )
-            ).use { conversation ->
-                current = conversation
+            conversation.use { conv ->
+                current = conv
                 if (cancelled) {
-                    runCatching { conversation.cancelProcess() }
-                    return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+                    runCatching { conv.cancelProcess() }
+                    return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed(), prefixCached = prefixCached)
                 }
-                val message = conversation.sendMessage(
-                    prompt,
+                val message = conv.sendMessage(
+                    messageText,
                     responseFormat = ResponseFormat.json(RESPONSE_SCHEMA_JSON)
                 )
                 val text = message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
                 val wallMs = elapsed()
-                val bench = runCatching { conversation.getBenchmarkInfo() }.getOrNull()
+                val bench = runCatching { conv.getBenchmarkInfo() }.getOrNull()
                 EngineCall(
                     rawOutput = text,
                     error = null,
@@ -133,14 +213,26 @@ class LiteRtExtractionEngine private constructor(
                     decodeTokens = bench?.lastDecodeTokenCount,
                     prefillTokensPerSecond = bench?.lastPrefillTokensPerSecond,
                     decodeTokensPerSecond = bench?.lastDecodeTokensPerSecond,
-                    timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond
+                    timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond,
+                    prefixCached = prefixCached
                 )
             }
         } catch (e: Exception) {
-            EngineCall(rawOutput = null, error = "${e.javaClass.simpleName}: ${e.message}", wallMs = elapsed())
+            EngineCall(
+                rawOutput = null,
+                error = "${e.javaClass.simpleName}: ${e.message}",
+                wallMs = elapsed(),
+                prefixCached = prefixCached
+            )
         } finally {
             current = null
         }
+    }
+
+    private fun clearPrefixCache() {
+        runCatching { cachedPrefix?.close() }
+        cachedPrefix = null
+        cachedPrefixKey = null
     }
 
     override fun cancel() {
@@ -148,5 +240,8 @@ class LiteRtExtractionEngine private constructor(
         runCatching { current?.cancelProcess() }
     }
 
-    override fun close() = engine.close()
+    override fun close() {
+        clearPrefixCache()
+        engine.close()
+    }
 }

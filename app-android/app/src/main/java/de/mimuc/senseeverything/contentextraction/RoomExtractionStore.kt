@@ -20,4 +20,7 @@ class RoomExtractionStore(database: AppDatabase) : ExtractionStore {
         dao.flagAll(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED)
         return count
     }
+
+    override fun countUnhandled(): Int =
+        dao.countWithoutFlag(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED)
 }

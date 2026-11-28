@@ -79,3 +79,15 @@ fun serialize(screen: Screen, p: Params, segmentIndices: Set<Int>? = null): Stri
     }
     return out.joinToString("\n")
 }
+
+/**
+ * Normalized text of one segment for 100% lossless exact deduplication: the formatted `rows` lines
+ * without global line numbers, plus the segment's clip flags. Ignores SCREEN CHROME and bounds
+ * jitter that does not change the serialized segment text the model sees.
+ */
+fun segmentDedupeSignature(seg: Segment, p: Params): String {
+    val lines = groupLines(seg.entries, p).joinToString("\n") { line ->
+        line.joinToString(" · ") { formatEntry(it) }
+    }
+    return "${seg.clippedTop}|${seg.clippedBottom}\n$lines"
+}

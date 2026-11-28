@@ -25,6 +25,9 @@ interface ExtractionStore {
 
     /** Flags every unhandled UITree row; returns how many. */
     fun flagAllUnhandled(): Int
+
+    /** Remaining unhandled UITree rows for progress logging, or -1 if unavailable. */
+    fun countUnhandled(): Int = -1
 }
 
 /**
@@ -63,7 +66,23 @@ class RunSummary {
     var snapshotsExtracted = 0
     var calls = 0
     var callErrors = 0
+    var callsDeduplicated = 0
+    var callsPrefixCached = 0
+    var prefixCacheError: String? = null
 }
+
+/** Progress emitted after each handled row (for live logcat monitoring). */
+data class RowProgress(
+    val rowId: Int,
+    val rowsHandled: Int,
+    val remainingRows: Int,
+    val snapshotsSeen: Int,
+    val snapshotsExtracted: Int,
+    val calls: Int,
+    val callsDeduplicated: Int,
+    val callErrors: Int,
+    val wallMs: Long
+)
 
 const val OUTCOME_NOTHING_TO_DO = "nothing_to_do"
 const val OUTCOME_DONE = "done"
@@ -96,7 +115,9 @@ class ExtractionRunner(
     private val state: RunState,
     private val openEngine: () -> EngineOpening,
     private val runId: String,
-    private val now: () -> Long = System::currentTimeMillis
+    private val now: () -> Long = System::currentTimeMillis,
+    private val onEngineOpened: (backend: String, initMs: Long, gpuError: String?) -> Unit = { _, _, _ -> },
+    private val onRowHandled: (RowProgress) -> Unit = {}
 ) {
     companion object {
         /** a phase (engine start or a row) the process died in this often is not tried again */
@@ -104,9 +125,22 @@ class ExtractionRunner(
         const val PHASE_ENGINE = "engine_start"
         const val PHASE_ROW = "row"
         private const val WATCH_INTERVAL_MS = 250L
+        /** bounded LRU cap for lossless exact segment deduplication across rows in one run */
+        private const val MAX_DEDUPE_CACHE_ENTRIES = 2_000
     }
 
+    private class CachedSegment(
+        val sourceSnapshotId: String,
+        val sourceSegmentIndex: Int,
+        val parsedItems: List<JsonObject>
+    )
+
     private val hints = config.packages.associate { it.packageName to it.hint }
+
+    private fun newSegmentCache() = object : LinkedHashMap<String, CachedSegment>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedSegment>?): Boolean =
+            size > MAX_DEDUPE_CACHE_ENTRIES
+    }
 
     fun run(shouldContinue: () -> Boolean): RunSummary {
         val summary = RunSummary()
@@ -128,6 +162,7 @@ class ExtractionRunner(
                 summary.backend = opening.engine.backend
                 summary.gpuError = opening.gpuError
                 summary.engineInitMs = opening.initMs
+                onEngineOpened(opening.engine.backend, opening.initMs, opening.gpuError)
                 opening.engine
             }
         }
@@ -141,6 +176,7 @@ class ExtractionRunner(
             }
         }.apply { isDaemon = true; start() }
 
+        val segmentCache = newSegmentCache()
         try {
             var crashedRow = previous?.takeIf { it.phase == PHASE_ROW }
             while (true) {
@@ -155,12 +191,13 @@ class ExtractionRunner(
                 }
                 val attempt = if (crashedRow?.rowId == row.id) crashedRow.attempts + 1 else 1
                 crashedRow = null
-                if (!handleRow(row, attempt, engine, summary, shouldContinue)) {
+                if (!handleRow(row, attempt, engine, summary, segmentCache, shouldContinue)) {
                     summary.outcome = OUTCOME_STOPPED
                     break
                 }
             }
         } finally {
+            summary.prefixCacheError = engine.prefixCacheError
             watcher.interrupt()
             engine.close()
             state.clear()
@@ -194,8 +231,13 @@ class ExtractionRunner(
         attempt: Int,
         engine: ExtractionEngine,
         summary: RunSummary,
+        segmentCache: MutableMap<String, CachedSegment>,
         shouldContinue: () -> Boolean
     ): Boolean {
+        val rowStart = System.nanoTime()
+        val callsBefore = summary.calls
+        val dedupedBefore = summary.callsDeduplicated
+        val errorsBefore = summary.callErrors
         val snapshots = try {
             decodeUiTreeBatch(row.data)
         } catch (e: Exception) {
@@ -218,13 +260,26 @@ class ExtractionRunner(
         val readings = mutableListOf<LogData>()
         for (snapshot in sampled) {
             if (!shouldContinue()) return false
-            val reading = extract(snapshot, engine, summary, shouldContinue) ?: return false
+            val reading = extract(snapshot, engine, summary, segmentCache, shouldContinue) ?: return false
             readings += reading
             summary.snapshotsExtracted++
         }
         if (!shouldContinue()) return false
         store.saveHandled(row.id, readings)
         summary.rowsHandled++
+        onRowHandled(
+            RowProgress(
+                rowId = row.id,
+                rowsHandled = summary.rowsHandled,
+                remainingRows = store.countUnhandled(),
+                snapshotsSeen = snapshots.size,
+                snapshotsExtracted = readings.size,
+                calls = summary.calls - callsBefore,
+                callsDeduplicated = summary.callsDeduplicated - dedupedBefore,
+                callErrors = summary.callErrors - errorsBefore,
+                wallMs = (System.nanoTime() - rowStart) / 1_000_000
+            )
+        )
         return true
     }
 
@@ -232,6 +287,7 @@ class ExtractionRunner(
         snapshot: BatchSnapshot,
         engine: ExtractionEngine,
         summary: RunSummary,
+        segmentCache: MutableMap<String, CachedSegment>,
         shouldContinue: () -> Boolean
     ): LogData? {
         val start = System.nanoTime()
@@ -240,11 +296,42 @@ class ExtractionRunner(
         val calls = mutableListOf<ExtractionCallRecord>()
         for (call in plan.calls) {
             if (!shouldContinue()) return null
-            val result = engine.generate(call.prompt)
+            val cached = if (call.dedupeKey.isNotEmpty()) segmentCache[call.dedupeKey] else null
+            if (cached != null) {
+                summary.callsDeduplicated++
+                cached.parsedItems.forEach { items += JsonObject(it + ("_segment" to JsonPrimitive(call.segmentIndex))) }
+                calls += ExtractionCallRecord(
+                    segment = call.segmentIndex,
+                    templateHash = call.templateHash,
+                    prompt = "",
+                    rawOutput = null,
+                    error = null,
+                    wallMs = 0,
+                    prefillTokens = null,
+                    decodeTokens = null,
+                    prefillTokensPerSecond = null,
+                    decodeTokensPerSecond = null,
+                    timeToFirstTokenSeconds = null,
+                    deduplicatedFromSnapshotId = cached.sourceSnapshotId,
+                    deduplicatedFromSegment = cached.sourceSegmentIndex,
+                    prefixCached = null
+                )
+                continue
+            }
+            val result = if (call.prefix.isNotEmpty()) {
+                engine.generate(call.prefix, call.userMessage)
+            } else {
+                engine.generate(call.prompt)
+            }
             summary.calls++
+            if (result.prefixCached) summary.callsPrefixCached++
             val (parsed, parseError) = parseItems(result.rawOutput)
             val error = result.error ?: parseError
-            if (error != null) summary.callErrors++
+            if (error != null) {
+                summary.callErrors++
+            } else if (call.dedupeKey.isNotEmpty()) {
+                segmentCache[call.dedupeKey] = CachedSegment(snapshot.snapshotId, call.segmentIndex, parsed)
+            }
             parsed.forEach { items += JsonObject(it + ("_segment" to JsonPrimitive(call.segmentIndex))) }
             calls += ExtractionCallRecord(
                 segment = call.segmentIndex,
@@ -257,7 +344,8 @@ class ExtractionRunner(
                 decodeTokens = result.decodeTokens,
                 prefillTokensPerSecond = result.prefillTokensPerSecond,
                 decodeTokensPerSecond = result.decodeTokensPerSecond,
-                timeToFirstTokenSeconds = result.timeToFirstTokenSeconds
+                timeToFirstTokenSeconds = result.timeToFirstTokenSeconds,
+                prefixCached = result.prefixCached
             )
         }
         val kept = postprocess(items)

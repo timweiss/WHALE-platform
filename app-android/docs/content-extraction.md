@@ -105,12 +105,19 @@ and CPU time and peak memory of a run cover only the extraction.
 - **One run at a time:** a lock file (`content_extraction/run.lock`), so a manual and a scheduled run
   never load two models.
 - **Per row** (oldest first, a batch of up to four snapshots): snapshots of configured apps with
-  `isSampled(snapshotId, sampleRate)` are extracted, one call per segment. The readings and the row's
-  flag are written in one transaction; a run stopped in the middle of a row leaves the row for the
-  next run.
+  `isSampled(snapshotId, sampleRate)` are extracted, one call per segment. Identical segments
+  within the same run (same app, template hash, normalized `rows` text without line numbers, and
+  clip flags) are extracted once and reused losslessly across snapshots/rows (`callsDeduplicated`,
+  `deduplicatedFromSnapshotId`/`deduplicatedFromSegment`; failed calls are never cached). The
+  readings and the row's flag are written in one transaction; a run stopped in the middle of a row
+  leaves the row for the next run. Each handled row logs a progress line (`WHALELog.i`).
 - **Generation:** LiteRT-LM, GPU first and CPU if the GPU engine can't be created; greedy
   (temperature 0), thinking off, output constrained to the JSON schema, 8192 tokens of context,
-  at most 4096 output tokens; a fresh conversation per call.
+  at most 4096 output tokens. The static per-app prompt prefix (rules + format + hint block) is
+  prefilled once into a cached `Conversation` (`systemInstruction` + `prefillPrefaceOnInit = true`,
+  at most one cached app at a time to bound KV-cache RAM) and cloned per segment call
+  (`Conversation.clone()`). If prefix prefill or cloning fails on a backend/device, the engine
+  records `prefixCacheError` and falls back to fresh single-message conversations.
 - **Engine can't start** (on GPU and CPU): the run records why and flags every waiting row, so they
   upload without results. The next run tries again.
 - **Crashes:** before starting the engine and before each row the run writes

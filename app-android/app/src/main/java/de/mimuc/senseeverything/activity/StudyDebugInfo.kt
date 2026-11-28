@@ -440,8 +440,10 @@ private fun ContentExtractionDebugSection(
             "Last run (${run.trigger}, ${dateFromTimestamp(run.startedAt)}): ${run.outcome} after $seconds s, " +
                     "backend ${run.backend ?: "-"}, engine start ${run.engineInitMs ?: "-"} ms. " +
                     "${run.rowsHandled} rows, ${run.snapshotsExtracted} snapshots, ${run.calls} calls " +
-                    "(${run.callErrors} errors). CPU ${run.cpuMs / 1000} s, peak memory " +
+                    "(${run.callsDeduplicated} deduped, ${run.callsPrefixCached} prefix-cached, ${run.callErrors} errors). " +
+                    "CPU ${run.cpuMs / 1000} s, peak memory " +
                     "${run.peakRssKb?.let { it / 1024 } ?: "-"} MB, battery $battery." +
+                    (run.prefixCacheError?.let { "\nPrefix cache fallback: $it" } ?: "") +
                     run.engineErrors.joinToString("") { "\nError: $it" }
         )
     }

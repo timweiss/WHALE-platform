@@ -18,7 +18,7 @@ const val SENSOR_CONTENT_EXTRACTION_RUN = "ContentExtractionRun"
 data class ExtractionCallRecord(
     val segment: Int,
     val templateHash: String,
-    /** the exact prompt, as the harness's transcripts keep the exact request */
+    /** the exact prompt (empty when deduplicated from an earlier identical segment) */
     val prompt: String,
     val rawOutput: String?,
     /** engine error, or why rawOutput isn't usable JSON */
@@ -28,7 +28,12 @@ data class ExtractionCallRecord(
     val decodeTokens: Int?,
     val prefillTokensPerSecond: Double?,
     val decodeTokensPerSecond: Double?,
-    val timeToFirstTokenSeconds: Double?
+    val timeToFirstTokenSeconds: Double?,
+    /** non-null when reused from an identical segment already extracted in the same run */
+    val deduplicatedFromSnapshotId: String? = null,
+    val deduplicatedFromSegment: Int? = null,
+    /** true when answered via a cloned prefilled-prefix conversation, null when deduplicated */
+    val prefixCached: Boolean? = null
 )
 
 @Serializable
@@ -99,6 +104,12 @@ data class ContentExtractionRunReading(
     val snapshotsExtracted: Int,
     val calls: Int,
     val callErrors: Int,
+    /** segment calls avoided by lossless exact deduplication within the run */
+    val callsDeduplicated: Int = 0,
+    /** model calls answered from a cloned prefilled-prefix conversation */
+    val callsPrefixCached: Int = 0,
+    /** why prefix caching was disabled and fell back to full prompts, if it failed */
+    val prefixCacheError: String? = null,
     /** CPU time of the :extraction process during the run */
     val cpuMs: Long,
     /** VmHWM of the :extraction process; for this run only if peakRssReset */

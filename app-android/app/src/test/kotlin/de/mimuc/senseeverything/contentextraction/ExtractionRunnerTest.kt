@@ -45,14 +45,23 @@ class ExtractionRunnerTest {
             saved[rowId] = readings
         }
         override fun flagAllUnhandled(): Int = unhandled.size.also { flaggedAll += it; unhandled.clear() }
+        override fun countUnhandled(): Int = unhandled.size
     }
 
-    private class FakeEngine(val answer: (Int) -> EngineCall) : ExtractionEngine {
+    private class FakeEngine(
+        override val prefixCacheError: String? = null,
+        val answer: (Int) -> EngineCall
+    ) : ExtractionEngine {
         override val backend = "cpu"
         val prompts = mutableListOf<String>()
+        val prefixCalls = mutableListOf<Pair<String, String>>()
         var closed = false
         var cancelled = false
         override fun generate(prompt: String): EngineCall = answer(prompts.size).also { prompts += prompt }
+        override fun generate(prefix: String, userMessage: String): EngineCall {
+            prefixCalls += prefix to userMessage
+            return generate("$prefix\n$userMessage")
+        }
         override fun cancel() { cancelled = true }
         override fun close() { closed = true }
     }
@@ -239,5 +248,64 @@ class ExtractionRunnerTest {
         assertEquals(OUTCOME_NOTHING_TO_DO, summary.outcome)
         assertEquals(0, engineOpened)
         assertFalse(File(dir, "run-state.json").exists())
+    }
+
+    @Test
+    fun deduplicatesIdenticalSegmentsAcrossRowsAndReportsRowProgress() {
+        // Two rows with the exact same 3-segment feed screen: row 1 calls the engine 3 times,
+        // row 2 reuses all 3 segments losslessly (0 engine calls).
+        val store = FakeStore(listOf(row(1, "feed-1" to feedApp), row(2, "feed-2" to feedApp)))
+        val engine = FakeEngine { ok().let { EngineCall(it.rawOutput, null, 5, 100, 40, prefixCached = true) } }
+        val progress = mutableListOf<RowProgress>()
+
+        val summary = ExtractionRunner(
+            config, store, state, { EngineOpening.Opened(engine, 1, null) }, runId = "run-1",
+            now = { 42 }, onRowHandled = { progress += it }
+        ).run { true }
+
+        assertEquals(OUTCOME_DONE, summary.outcome)
+        assertEquals(3, summary.calls)
+        assertEquals(3, summary.callsDeduplicated)
+        assertEquals(3, summary.callsPrefixCached)
+        assertEquals(3, engine.prompts.size)
+        assertEquals(3, engine.prefixCalls.size)
+        // Prefix + userMessage reconstruct the exact harness prompt
+        assertEquals(expectedPrompts, engine.prefixCalls.map { (p, u) -> "$p\n$u" })
+
+        val r1 = readingsOf(store, 1).single()
+        val r2 = readingsOf(store, 2).single()
+        assertEquals(r1.items, r2.items)
+        assertEquals(r1.droppedItems, r2.droppedItems)
+        assertEquals(listOf(true, true, true), r1.calls.map { it.prefixCached })
+        assertEquals(listOf("feed-1", "feed-1", "feed-1"), r2.calls.map { it.deduplicatedFromSnapshotId })
+        assertEquals(listOf(0, 1, 2), r2.calls.map { it.deduplicatedFromSegment })
+        assertTrue(r2.calls.all { it.prompt.isEmpty() && it.wallMs == 0L && it.prefixCached == null })
+
+        assertEquals(2, progress.size)
+        assertEquals(1, progress[0].rowId)
+        assertEquals(1, progress[0].remainingRows)
+        assertEquals(3, progress[0].calls)
+        assertEquals(0, progress[0].callsDeduplicated)
+        assertEquals(2, progress[1].rowId)
+        assertEquals(0, progress[1].remainingRows)
+        assertEquals(0, progress[1].calls)
+        assertEquals(3, progress[1].callsDeduplicated)
+    }
+
+    @Test
+    fun failedCallsAreNotCachedForLaterIdenticalSegments() {
+        val store = FakeStore(listOf(row(1, "feed-1" to feedApp), row(2, "feed-2" to feedApp)))
+        val engine = FakeEngine { i ->
+            if (i == 0) EngineCall(null, "LiteRtLmJniException: transient", wallMs = 1) else ok()
+        }
+
+        val summary = runner(store) { EngineOpening.Opened(engine, 1, null) }.run { true }
+
+        // Row 1: seg 0 failed (not cached), seg 1 & 2 succeeded (cached).
+        // Row 2: seg 0 retried on engine, seg 1 & 2 deduplicated.
+        assertEquals(4, summary.calls)
+        assertEquals(2, summary.callsDeduplicated)
+        assertEquals(1, summary.callErrors)
+        assertEquals(3, readingsOf(store, 2).single().items.size)
     }
 }

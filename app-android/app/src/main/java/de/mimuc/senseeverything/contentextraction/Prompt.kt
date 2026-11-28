@@ -43,13 +43,16 @@ const val FORMAT_SEGMENT_V1 = """The CONTENT below is ONE segment of the screen.
 /** RESPONSE_SCHEMA as the harness sends it (json.dumps), for constrained decoding. */
 const val RESPONSE_SCHEMA_JSON = """{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content_type": {"type": "string", "enum": ["post", "video", "reel", "story", "story_tray_profile", "profile", "suggested_profile", "comment", "chat_message", "other"]}, "username": {"type": ["string", "null"]}, "display_name": {"type": ["string", "null"]}, "caption": {"type": ["string", "null"]}, "caption_truncated": {"type": "boolean"}, "is_advertisement": {"type": "boolean"}, "like_count": {"type": ["integer", "null"]}, "comment_count": {"type": ["integer", "null"]}, "share_count": {"type": ["integer", "null"]}, "bookmark_count": {"type": ["integer", "null"]}, "post_date": {"type": ["string", "null"]}, "incomplete": {"type": "boolean"}, "additional_metadata": {"type": "object"}}, "required": ["content_type", "username", "display_name", "caption", "caption_truncated", "is_advertisement", "like_count", "comment_count", "share_count", "bookmark_count", "post_date", "incomplete", "additional_metadata"]}}}, "required": ["items"]}"""
 
-/** build_prompt("D", app, body, hints_text, "v1"): the single user message for one call. */
-fun buildPrompt(app: String, body: String, hintText: String?): String {
+/** The static prefix shared across every call for an app (rules + format + optional hint block). */
+fun buildPromptPrefix(app: String, hintText: String?): String {
     val parts = mutableListOf(rulesV1(app), FORMAT_LINES, FORMAT_SEGMENT_V1)
     if (!hintText.isNullOrEmpty()) parts.add(hintText)
-    parts.add("=== Screen ===\n$body")
     return parts.joinToString("\n")
 }
+
+/** build_prompt("D", app, body, hints_text, "v1"): the single user message for one call. */
+fun buildPrompt(app: String, body: String, hintText: String?): String =
+    "${buildPromptPrefix(app, hintText)}\n=== Screen ===\n$body"
 
 /**
  * The harness's prompt template hash (run.py): sha256 of the prompt without its screen part, first
@@ -66,7 +69,13 @@ class PlannedCall(
     val segmentIndex: Int,
     /** the serialized screen part, as the harness's `body` */
     val body: String,
-    val prompt: String
+    val prompt: String,
+    /** shared per-app prefix for KV-cache reuse (rules + format + hint block) */
+    val prefix: String = "",
+    /** per-segment suffix ("=== Screen ===\n<body>") */
+    val userMessage: String = "=== Screen ===\n$body",
+    /** lossless exact deduplication key (app, template hash, normalized segment lines, clip flags) */
+    val dedupeKey: String = ""
 ) {
     val templateHash: String get() = templateHash(prompt, body)
 }
@@ -79,9 +88,14 @@ class ScreenPlan(val screen: Screen, val calls: List<PlannedCall>)
  */
 fun planCalls(root: Node, app: String, hintText: String?, p: Params = Params()): ScreenPlan {
     val screen = buildScreen(root, p)
+    val prefix = buildPromptPrefix(app, hintText)
     val calls = screen.segments.indices.map { i ->
         val body = serialize(screen, p, setOf(i))
-        PlannedCall(i, body, buildPrompt(app, body, hintText))
+        val userMessage = "=== Screen ===\n$body"
+        val prompt = "$prefix\n$userMessage"
+        val hash = templateHash(prompt, body)
+        val dedupeKey = "$app|$hash|${segmentDedupeSignature(screen.segments[i], p)}"
+        PlannedCall(i, body, prompt, prefix, userMessage, dedupeKey)
     }
     return ScreenPlan(screen, calls)
 }

@@ -143,7 +143,19 @@ class ContentExtractionWorker @AssistedInject constructor(
             store = RoomExtractionStore(database),
             state = RunState(File(root, "run-state.json")),
             openEngine = { LiteRtExtractionEngine.open(ModelStore.modelFile(root, config.model.sha256), cacheDir) },
-            runId = runId
+            runId = runId,
+            onEngineOpened = { backend, initMs, gpuError ->
+                val fallbackNote = if (gpuError != null) " (gpu failed: $gpuError)" else ""
+                WHALELog.i(TAG, "Run $runId: engine ready on $backend in $initMs ms$fallbackNote")
+            },
+            onRowHandled = { p ->
+                WHALELog.i(
+                    TAG,
+                    "Run $runId: row ${p.rowId} (#${p.rowsHandled}, ${p.remainingRows} waiting): " +
+                            "${p.snapshotsExtracted}/${p.snapshotsSeen} snapshots, ${p.calls} calls " +
+                            "(${p.callsDeduplicated} deduped, ${p.callErrors} errors) in ${p.wallMs} ms"
+                )
+            }
         )
         val summary = if (ModelStore.isReady(root, config.model)) {
             val manual = trigger == TRIGGER_MANUAL
@@ -177,6 +189,9 @@ class ContentExtractionWorker @AssistedInject constructor(
             snapshotsExtracted = summary.snapshotsExtracted,
             calls = summary.calls,
             callErrors = summary.callErrors,
+            callsDeduplicated = summary.callsDeduplicated,
+            callsPrefixCached = summary.callsPrefixCached,
+            prefixCacheError = summary.prefixCacheError,
             cpuMs = Measurements.cpuMs() - cpuStart,
             peakRssKb = Measurements.peakRssKb(),
             peakRssReset = peakRssReset,
@@ -199,7 +214,9 @@ class ContentExtractionWorker @AssistedInject constructor(
         }
         WHALELog.i(
             TAG, "Run $runId: ${summary.outcome}, ${summary.rowsHandled} rows, ${summary.snapshotsExtracted} snapshots, " +
-                    "${summary.calls} calls (${summary.callErrors} errors), backend ${summary.backend}"
+                    "${summary.calls} calls (${summary.callsDeduplicated} deduped, ${summary.callsPrefixCached} prefix-cached, " +
+                    "${summary.callErrors} errors), backend ${summary.backend}" +
+                    (summary.prefixCacheError?.let { ", prefixCacheError: $it" } ?: "")
         )
         return summary.outcome
     }
