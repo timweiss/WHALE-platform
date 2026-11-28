@@ -99,6 +99,7 @@ class StartStudyViewModel @Inject constructor(
             val study = loadStudy(api, studyId)
             if (study != null) {
                 WHALELog.d("StartStudyViewModel", "Loaded study: $study")
+                studyRepository.saveStudy(study)
                 val token = dataStoreManager.tokenFlow.first()
                 enqueueSensorReadingsUploadWorker(context, token)
                 enqueueUnsatisfiedSensorReadingsCleanupWorker(context)
@@ -107,7 +108,6 @@ class StartStudyViewModel @Inject constructor(
                     enqueueScheduledContentExtraction(context)
                 }
 
-                studyRepository.saveStudy(study)
                 dataStoreManager.saveStudyDays(study.durationDays)
                 dataStoreManager.saveRemainingStudyDays(study.durationDays)
                 dataStoreManager.saveSensitiveDataSalt(generateSensitiveDataSalt())

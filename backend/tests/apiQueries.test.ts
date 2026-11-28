@@ -989,6 +989,15 @@ describe('content extraction config', () => {
       { model: { sha256: 'AB12', sizeBytes: 1 } },
     ],
     ['no packages', { packages: [] }],
+    [
+      'duplicate package names',
+      {
+        packages: [
+          { packageName: 'com.instagram.android', hint: null },
+          { packageName: 'com.instagram.android', hint: 'other' },
+        ],
+      },
+    ],
     ['a sample rate of 0', { sampleRate: 0 }],
     ['a sample rate above 1', { sampleRate: 1.5 }],
   ])('should reject %s', async (_, change) => {

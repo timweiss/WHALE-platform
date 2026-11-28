@@ -127,6 +127,7 @@ public class SEApplicationController extends Application implements Configuratio
         return new Configuration.Builder()
                 .setMinimumLoggingLevel(Log.INFO)
                 .setWorkerFactory(workerFactory)
+                .setDefaultProcessName(getPackageName())
                 .build();
     }
 }

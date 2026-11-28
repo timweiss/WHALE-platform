@@ -58,6 +58,9 @@ interface LogDataDao {
     @Query("SELECT EXISTS (SELECT 1 FROM logdata JOIN log_data_flag_status fs ON logdata.id=fs.logDataId WHERE fs.flagsSatisfied = TRUE AND synced = FALSE AND timestamp <= :cutoffTimestamp)")
     fun hasUnsyncedBefore(cutoffTimestamp: Long): Boolean
 
+    @Query("SELECT EXISTS (SELECT 1 FROM logdata JOIN log_data_flag_status fs ON logdata.id=fs.logDataId WHERE fs.flagsSatisfied = TRUE AND synced = FALSE AND sensorName IN (:sensorNames))")
+    fun hasUnsyncedForSensors(sensorNames: List<String>): Boolean
+
     @Query("SELECT EXISTS (SELECT 1 FROM logdata JOIN log_data_flag_status fs ON logdata.id=fs.logDataId WHERE fs.flagsSatisfied = TRUE AND synced = FALSE AND timestamp <= :cutoffTimestamp)")
     fun hasUnsyncedBeforeFlow(cutoffTimestamp: Long): Flow<Boolean>
 

@@ -196,6 +196,7 @@ class ExtractionRunnerTest {
         val summary = runner(store) { EngineOpening.Opened(engine, 1, null) }.run { !stop }
 
         assertEquals(OUTCOME_STOPPED, summary.outcome)
+        assertEquals(1, engine.prompts.size) // stopped after the first segment, remaining segments skipped
         assertTrue(store.saved.isEmpty())
         assertEquals(1, store.unhandled.size)
         assertNull(state.read()) // a stop is not a crash

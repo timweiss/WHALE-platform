@@ -218,7 +218,8 @@ class ExtractionRunner(
         val readings = mutableListOf<LogData>()
         for (snapshot in sampled) {
             if (!shouldContinue()) return false
-            readings += extract(snapshot, engine, summary)
+            val reading = extract(snapshot, engine, summary, shouldContinue) ?: return false
+            readings += reading
             summary.snapshotsExtracted++
         }
         if (!shouldContinue()) return false
@@ -227,18 +228,25 @@ class ExtractionRunner(
         return true
     }
 
-    private fun extract(snapshot: BatchSnapshot, engine: ExtractionEngine, summary: RunSummary): LogData {
+    private fun extract(
+        snapshot: BatchSnapshot,
+        engine: ExtractionEngine,
+        summary: RunSummary,
+        shouldContinue: () -> Boolean
+    ): LogData? {
         val start = System.nanoTime()
         val plan = planCalls(toTree(rawNodesFromJson(snapshot.nodes)), snapshot.appPackage, hints[snapshot.appPackage])
         val items = mutableListOf<JsonObject>()
-        val calls = plan.calls.map { call ->
+        val calls = mutableListOf<ExtractionCallRecord>()
+        for (call in plan.calls) {
+            if (!shouldContinue()) return null
             val result = engine.generate(call.prompt)
             summary.calls++
             val (parsed, parseError) = parseItems(result.rawOutput)
             val error = result.error ?: parseError
             if (error != null) summary.callErrors++
             parsed.forEach { items += JsonObject(it + ("_segment" to JsonPrimitive(call.segmentIndex))) }
-            ExtractionCallRecord(
+            calls += ExtractionCallRecord(
                 segment = call.segmentIndex,
                 templateHash = call.templateHash,
                 prompt = call.prompt,

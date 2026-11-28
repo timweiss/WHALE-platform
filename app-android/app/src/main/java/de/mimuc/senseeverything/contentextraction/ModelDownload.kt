@@ -52,7 +52,9 @@ class DownloadFailures(root: File) {
     fun record(reason: String): State {
         val next = State(read().count + 1, reason)
         file.parentFile?.mkdirs()
-        file.writeText(Json.encodeToString(next))
+        val tmp = File(file.path + ".tmp")
+        tmp.writeText(Json.encodeToString(next))
+        tmp.renameTo(file)
         return next
     }
 

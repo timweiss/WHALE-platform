@@ -73,6 +73,8 @@ import de.mimuc.senseeverything.api.model.Study
 import de.mimuc.senseeverything.api.model.ema.QuestionnaireTrigger
 import de.mimuc.senseeverything.api.model.ema.fullQuestionnaireJson
 import de.mimuc.senseeverything.contentextraction.FLAG_EXTRACTION_HANDLED
+import de.mimuc.senseeverything.contentextraction.SENSOR_CONTENT_EXTRACTION
+import de.mimuc.senseeverything.contentextraction.SENSOR_CONTENT_EXTRACTION_RUN
 import de.mimuc.senseeverything.data.DataStoreManager
 import de.mimuc.senseeverything.data.StudyRepository
 import de.mimuc.senseeverything.sensor.implementation.UITreeSensor
@@ -212,9 +214,14 @@ class StudyHomeViewModel @Inject constructor(
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 val studyEndTimestamp = dataStoreManager.timestampStudyEndFlow.first()
-                _hasUnsyncedBeforeStudyEnd.value = database.logDataDao().hasUnsyncedBefore(studyEndTimestamp)
+                val hasContentExtraction = dataStoreManager.studyFlow.first()?.contentExtraction != null
+                // extraction runs after the study end produce readings with timestamp > studyEndTimestamp
+                val hasUnsyncedExtraction = hasContentExtraction &&
+                        database.logDataDao().hasUnsyncedForSensors(listOf(SENSOR_CONTENT_EXTRACTION, SENSOR_CONTENT_EXTRACTION_RUN))
+                _hasUnsyncedBeforeStudyEnd.value =
+                        database.logDataDao().hasUnsyncedBefore(studyEndTimestamp) || hasUnsyncedExtraction
                 // held-back trees don't count as unsynced above (their upload flag is missing)
-                _contentExtractionPending.value = dataStoreManager.studyFlow.first()?.contentExtraction != null &&
+                _contentExtractionPending.value = hasContentExtraction &&
                         database.logDataDao().countWithoutFlag(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED) > 0
             }
         }

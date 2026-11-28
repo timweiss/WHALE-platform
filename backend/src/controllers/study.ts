@@ -27,7 +27,11 @@ const ContentExtractionBody = z
           hint: z.string().nullable(),
         }),
       )
-      .min(1),
+      .min(1)
+      .refine(
+        (pkgs) => new Set(pkgs.map((p) => p.packageName)).size === pkgs.length,
+        { message: 'package names must be unique' },
+      ),
     sampleRate: z.number().gt(0).lte(1).default(1),
   })
   .nullable()

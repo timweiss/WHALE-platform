@@ -52,7 +52,7 @@ fun toTree(raw: List<RawNode>): Node {
     val nodes = raw.associate { r ->
         r.id to Node(
             id = r.id,
-            type = r.type ?: "UNKNOWN",
+            type = r.type.takeUnless { it.isNullOrEmpty() } ?: "UNKNOWN",
             text = r.text,
             desc = r.contentDescription,
             x = r.relativeX,

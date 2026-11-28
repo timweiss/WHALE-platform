@@ -31,6 +31,7 @@ class BufferedLogWriterTest {
         override val unsyncedCount: Long get() = 0
         override fun getUnsyncedCountBefore(cutoffTimestamp: Long): Long = 0
         override fun hasUnsyncedBefore(cutoffTimestamp: Long): Boolean = false
+        override fun hasUnsyncedForSensors(sensorNames: List<String>): Boolean = false
         override fun hasUnsyncedBeforeFlow(cutoffTimestamp: Long): Flow<Boolean> = emptyFlow()
         override val lastItem: LogData? get() = null
         override fun updateLogData(vararg logData: LogData?) {}

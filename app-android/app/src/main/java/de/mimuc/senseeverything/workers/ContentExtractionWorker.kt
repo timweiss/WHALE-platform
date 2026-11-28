@@ -22,6 +22,7 @@ import de.mimuc.senseeverything.contentextraction.ContentExtractionRunReading
 import de.mimuc.senseeverything.contentextraction.DownloadFailures
 import de.mimuc.senseeverything.contentextraction.ExtractionRunner
 import de.mimuc.senseeverything.contentextraction.ExtractionWindow
+import de.mimuc.senseeverything.contentextraction.FLAG_EXTRACTION_HANDLED
 import de.mimuc.senseeverything.contentextraction.leavesNoBacklog
 import de.mimuc.senseeverything.contentextraction.LiteRtExtractionEngine
 import de.mimuc.senseeverything.contentextraction.Measurements
@@ -37,6 +38,7 @@ import de.mimuc.senseeverything.db.AppDatabase
 import de.mimuc.senseeverything.db.models.LogData
 import de.mimuc.senseeverything.helpers.backgroundWorkForegroundInfo
 import de.mimuc.senseeverything.logging.WHALELog
+import de.mimuc.senseeverything.sensor.implementation.UITreeSensor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
@@ -94,6 +96,14 @@ class ContentExtractionWorker @AssistedInject constructor(
 
         val root = ModelStore.root(applicationContext)
         if (!ModelStore.isReady(root, config.model) && !DownloadFailures(root).exhausted()) {
+            // If the study already ended with nothing left to extract, don't trigger a 2.6 GB download.
+            val noBacklog = withContext(Dispatchers.IO) {
+                database.logDataDao().nextWithoutFlag(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED) == null
+            }
+            if (!manual && noBacklog && dataStore.studyStateFlow.first() == StudyState.ENDED) {
+                withContext(NonCancellable + Dispatchers.IO) { finishIfStudyEnded() }
+                return Result.success()
+            }
             // also after a failed download: KEEP only adds one if none is pending
             WHALELog.i(TAG, "Model not there yet, waiting for its download")
             withContext(Dispatchers.IO) { ensureModelDownload(config) }
@@ -180,7 +190,13 @@ class ContentExtractionWorker @AssistedInject constructor(
         val json = Json.encodeToString(reading)
         database.logDataDao().insert(LogData(reading.endedAt, SENSOR_CONTENT_EXTRACTION_RUN, json))
         // for the debug screen: the reading is deleted once it is uploaded
-        runCatching { ModelStore.lastRunFile(root).writeText(json) }
+        runCatching {
+            val target = ModelStore.lastRunFile(root)
+            target.parentFile?.mkdirs()
+            val tmp = File(target.path + ".tmp")
+            tmp.writeText(json)
+            tmp.renameTo(target)
+        }
         WHALELog.i(
             TAG, "Run $runId: ${summary.outcome}, ${summary.rowsHandled} rows, ${summary.snapshotsExtracted} snapshots, " +
                     "${summary.calls} calls (${summary.callErrors} errors), backend ${summary.backend}"
@@ -203,6 +219,7 @@ class ContentExtractionWorker @AssistedInject constructor(
                 singleSensorReadingsUploadRequest(token, UploadWorkTag.FINAL_UPLOAD_AFTER_EXTRACTION, expedited = false)
             ).get(30, TimeUnit.SECONDS)
             workManager.cancelUniqueWork(UNIQUE_SCHEDULED).get(30, TimeUnit.SECONDS)
+            workManager.cancelUniqueWork(ModelDownloadWorker.UNIQUE_NAME).get(30, TimeUnit.SECONDS)
             WHALELog.i(TAG, "Study ended and all UI trees handled: final upload enqueued, extraction ends")
         } catch (e: Exception) {
             WHALELog.e(TAG, "Could not finish the extraction after the study end: $e")

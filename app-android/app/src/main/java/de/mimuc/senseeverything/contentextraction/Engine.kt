@@ -97,9 +97,13 @@ class LiteRtExtractionEngine private constructor(
     @Volatile
     private var current: Conversation? = null
 
+    @Volatile
+    private var cancelled = false
+
     override fun generate(prompt: String): EngineCall {
         val start = System.nanoTime()
         fun elapsed() = (System.nanoTime() - start) / 1_000_000
+        if (cancelled) return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
         return try {
             engine.createConversation(
                 ConversationConfig(
@@ -110,6 +114,10 @@ class LiteRtExtractionEngine private constructor(
                 )
             ).use { conversation ->
                 current = conversation
+                if (cancelled) {
+                    runCatching { conversation.cancelProcess() }
+                    return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
+                }
                 val message = conversation.sendMessage(
                     prompt,
                     responseFormat = ResponseFormat.json(RESPONSE_SCHEMA_JSON)
@@ -136,6 +144,7 @@ class LiteRtExtractionEngine private constructor(
     }
 
     override fun cancel() {
+        cancelled = true
         runCatching { current?.cancelProcess() }
     }
 
