@@ -16,6 +16,8 @@
 # Local configuration file (sdk path, etc)
 local.properties
 /local.properties
+keystore.properties
+/keystore.properties
 
 # Gradle generated files
 .gradle

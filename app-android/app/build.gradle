@@ -10,10 +10,44 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 
+def keystorePropsFile = rootProject.file('keystore.properties')
+def releaseSigningProps = new Properties()
+def hasReleaseSigning = false
+if (keystorePropsFile.exists() && !project.hasProperty('unsigned')) {
+    keystorePropsFile.withInputStream { releaseSigningProps.load(it) }
+    hasReleaseSigning = releaseSigningProps.getProperty('storeFile') && releaseSigningProps.getProperty('keyAlias')
+}
+
 android {
 
     compileSdk android_compile_version
     buildToolsVersion android_version
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                def rawStoreFile = releaseSigningProps.getProperty('storeFile').trim()
+                def resolvedPath = rawStoreFile.startsWith('~/')
+                        ? System.getProperty('user.home') + rawStoreFile.substring(1)
+                        : rawStoreFile
+                storeFile rootProject.file(resolvedPath)
+                keyAlias releaseSigningProps.getProperty('keyAlias').trim()
+                def ksPass = releaseSigningProps.getProperty('storePassword')
+                if (ksPass == null && releaseSigningProps.getProperty('passwordScript')) {
+                    def script = rootProject.file(releaseSigningProps.getProperty('passwordScript').trim())
+                    def proc = new ProcessBuilder('bash', script.absolutePath)
+                            .directory(rootProject.projectDir)
+                            .start()
+                    ksPass = proc.inputStream.getText('UTF-8').replaceAll(/[\r\n]+$/, '')
+                    if (proc.waitFor() != 0) {
+                        throw new GradleException("passwordScript ${script} failed: ${proc.errorStream.getText('UTF-8')}")
+                    }
+                }
+                storePassword ksPass
+                keyPassword releaseSigningProps.getProperty('keyPassword') ?: ksPass
+            }
+        }
+    }
 
     defaultConfig {
         applicationId "de.mimuc.whale"
@@ -75,6 +109,9 @@ android {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.txt'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     namespace 'de.mimuc.senseeverything'
