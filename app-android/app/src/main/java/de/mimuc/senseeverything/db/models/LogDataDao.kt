@@ -85,6 +85,13 @@ interface LogDataDao {
     fun nextWithoutFlag(sensorName: String, flag: String): LogData?
 
     @Query("""
+        SELECT * FROM logdata WHERE sensorName = :sensorName
+          AND NOT EXISTS (SELECT 1 FROM LogDataFlag f WHERE f.logDataId = logdata.id AND f.flag = :flag)
+        ORDER BY timestamp ASC, id ASC LIMIT :limit
+    """)
+    fun nextWithoutFlagBatch(sensorName: String, flag: String, limit: Int): List<LogData>
+
+    @Query("""
         SELECT COUNT(*) FROM logdata WHERE sensorName = :sensorName
           AND NOT EXISTS (SELECT 1 FROM LogDataFlag f WHERE f.logDataId = logdata.id AND f.flag = :flag)
     """)

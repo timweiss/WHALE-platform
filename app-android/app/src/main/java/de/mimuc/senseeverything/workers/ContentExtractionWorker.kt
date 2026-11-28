@@ -152,6 +152,8 @@ class ContentExtractionWorker @AssistedInject constructor(
                 val tag = "Run $runId: row ${c.rowId} ${c.snapshotId.take(8)} seg ${c.segmentIndex + 1}/${c.segmentCount} (${c.appPackage})"
                 if (c.deduplicated) {
                     WHALELog.i(TAG, "$tag: DEDUPED (${c.itemCount} items)")
+                } else if (c.containedInSnapshotId != null) {
+                    WHALELog.i(TAG, "$tag: CONTAINED (in ${c.containedInSnapshotId.take(8)} seg ${(c.containedInSegment ?: 0) + 1})")
                 } else {
                     val errNote = c.error?.let { ", err=${it.lineSequence().firstOrNull() ?: it}" } ?: ""
                     val rawNote = c.rawOutputPreview?.let { ", raw=\"$it\"" } ?: ""
@@ -168,7 +170,7 @@ class ContentExtractionWorker @AssistedInject constructor(
                     TAG,
                     "Run $runId: row ${p.rowId} (#${p.rowsHandled}, ${p.remainingRows} waiting): " +
                             "${p.snapshotsExtracted}/${p.snapshotsSeen} snapshots, ${p.calls} calls " +
-                            "(${p.callsDeduplicated} deduped, ${p.callErrors} errors) in ${p.wallMs} ms"
+                            "(${p.callsDeduplicated} deduped, ${p.callsContained} contained, ${p.callErrors} errors) in ${p.wallMs} ms"
                 )
             }
         )
@@ -205,6 +207,7 @@ class ContentExtractionWorker @AssistedInject constructor(
             calls = summary.calls,
             callErrors = summary.callErrors,
             callsDeduplicated = summary.callsDeduplicated,
+            callsContained = summary.callsContained,
             callsPrefixCached = summary.callsPrefixCached,
             prefixCacheError = summary.prefixCacheError,
             cpuMs = Measurements.cpuMs() - cpuStart,
@@ -229,8 +232,8 @@ class ContentExtractionWorker @AssistedInject constructor(
         }
         WHALELog.i(
             TAG, "Run $runId: ${summary.outcome}, ${summary.rowsHandled} rows, ${summary.snapshotsExtracted} snapshots, " +
-                    "${summary.calls} calls (${summary.callsDeduplicated} deduped, ${summary.callsPrefixCached} prefix-cached, " +
-                    "${summary.callErrors} errors), backend ${summary.backend}" +
+                    "${summary.calls} calls (${summary.callsDeduplicated} deduped, ${summary.callsContained} contained, " +
+                    "${summary.callsPrefixCached} prefix-cached, ${summary.callErrors} errors), backend ${summary.backend}" +
                     (summary.prefixCacheError?.let { ", prefixCacheError: $it" } ?: "")
         )
         return summary.outcome

@@ -108,4 +108,36 @@ class ContentExtractionCoreTest {
         assertEquals("Bergcafé „Hallo“ … ❄️", sanitizeForLiteRtJni("Bergcafé „Hallo“ … ❄️"))
         assertEquals("Wochenende ", sanitizeForLiteRtJni("Wochenende 🫶🏻🫵🏻"))
     }
+
+    @Test
+    fun planSessionContainmentPicksFullestUnclippedSegmentOverClippedSubsets() {
+        val clippedIn = SegmentCandidate(
+            id = 0, appPackage = "com.instagram.android", templateHash = "abc",
+            dedupeKey = "k0", timestamp = 1_000, clipCount = 1,
+            normalizedLines = setOf("anna.k", "Hello world")
+        )
+        val fullView = SegmentCandidate(
+            id = 1, appPackage = "com.instagram.android", templateHash = "abc",
+            dedupeKey = "k1", timestamp = 2_000, clipCount = 0,
+            normalizedLines = setOf("anna.k", "Hello world", "Gefällt mir · 42", "Vor 1 Stunde")
+        )
+        val clippedOut = SegmentCandidate(
+            id = 2, appPackage = "com.instagram.android", templateHash = "abc",
+            dedupeKey = "k2", timestamp = 3_000, clipCount = 1,
+            normalizedLines = setOf("Gefällt mir · 42", "Vor 1 Stunde")
+        )
+        val exactDupOfFull = SegmentCandidate(
+            id = 3, appPackage = "com.instagram.android", templateHash = "abc",
+            dedupeKey = "k1", timestamp = 4_000, clipCount = 0,
+            normalizedLines = setOf("anna.k", "Hello world", "Gefällt mir · 42", "Vor 1 Stunde")
+        )
+        val otherPost = SegmentCandidate(
+            id = 4, appPackage = "com.instagram.android", templateHash = "abc",
+            dedupeKey = "k4", timestamp = 5_000, clipCount = 0,
+            normalizedLines = setOf("bob", "Different post")
+        )
+
+        val contained = planSessionContainment(listOf(clippedIn, fullView, clippedOut, exactDupOfFull, otherPost))
+        assertEquals(mapOf(0 to 1, 2 to 1), contained)
+    }
 }

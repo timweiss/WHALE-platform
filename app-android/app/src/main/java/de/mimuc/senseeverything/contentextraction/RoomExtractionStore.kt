@@ -12,6 +12,10 @@ class RoomExtractionStore(database: AppDatabase) : ExtractionStore {
         dao.nextWithoutFlag(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED)
             ?.let { StoredRow(it.id, it.data.orEmpty()) }
 
+    override fun nextUnhandledRows(limit: Int): List<StoredRow> =
+        dao.nextWithoutFlagBatch(UITreeSensor.NAME, FLAG_EXTRACTION_HANDLED, limit)
+            .map { StoredRow(it.id, it.data.orEmpty()) }
+
     override fun saveHandled(rowId: Int, readings: List<LogData>) =
         dao.insertAndFlag(readings, rowId, FLAG_EXTRACTION_HANDLED)
 

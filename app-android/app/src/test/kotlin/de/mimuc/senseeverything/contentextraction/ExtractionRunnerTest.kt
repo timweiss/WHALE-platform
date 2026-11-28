@@ -40,6 +40,7 @@ class ExtractionRunnerTest {
         var flaggedAll = 0
 
         override fun nextUnhandledRow() = unhandled.firstOrNull()
+        override fun nextUnhandledRows(limit: Int) = unhandled.take(limit)
         override fun saveHandled(rowId: Int, readings: List<LogData>) {
             unhandled.removeIf { it.id == rowId }
             saved[rowId] = readings
@@ -335,5 +336,61 @@ class ExtractionRunnerTest {
         val metadata = item.getJSONObject("properties").getJSONObject("additional_metadata")
         assertEquals("object", metadata.getString("type"))
         assertFalse(metadata.has("additionalProperties"))
+    }
+
+    @Test
+    fun tier2wSkipsClippedSubsetWhenFullerSegmentAppearsLaterInSameSession() {
+        fun screenRow(id: Int, snapshotId: String, ts: Long, nodes: JSONArray): StoredRow {
+            val batch = JSONObject().put("timestamp", ts).put("count", 1).put("snapshots", JSONArray().put(
+                JSONObject().put("snapshotId", snapshotId).put("timestamp", ts).put("appPackage", feedApp)
+                    .put("framework", "VIEW").put("skeleton", JSONObject().put("signature", "s").put("nodes", nodes))
+            ))
+            val gz = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(batch.toString().toByteArray()) } }
+            return StoredRow(id, Base64.getEncoder().encodeToString(gz.toByteArray()))
+        }
+        fun node(id: Int, parentId: Int?, type: String, text: String?, y: Double, h: Double, scrollable: Boolean = false) =
+            JSONObject().put("id", id).put("parentId", parentId).put("type", type)
+                .put("text", text ?: JSONObject.NULL).put("contentDescription", JSONObject.NULL)
+                .put("relativeX", 0.0).put("relativeY", y).put("relativeWidth", 1.0).put("relativeHeight", h)
+                .put("scrollable", scrollable)
+
+        // Row 1 (t=1000): clipped fragment of post ("anna.k" only)
+        val clippedNodes = JSONArray()
+            .put(node(0, -1, "LIST", null, 0.0, 1.0, scrollable = true))
+            .put(node(1, 0, "CONTAINER", null, 0.9, 0.1))
+            .put(node(2, 1, "TEXT", "anna.k", 0.9, 0.1))
+        // Row 2 (t=2000, within 2-min session): full post ("anna.k" + caption + date in one post container)
+        val fullNodes = JSONArray()
+            .put(node(0, -1, "LIST", null, 0.0, 1.0, scrollable = true))
+            .put(node(1, 0, "CONTAINER", null, 0.1, 0.4))
+            .put(node(2, 1, "TEXT", "anna.k", 0.1, 0.1))
+            .put(node(3, 1, "TEXT", "First snow today!", 0.25, 0.1))
+            .put(node(4, 1, "TEXT", "Vor 2 Tagen", 0.4, 0.05))
+        // Row 3 (t=300_000, >2 min later): clipped fragment outside the session window -> must run!
+        val laterClipped = screenRow(3, "snap-later", 300_000, clippedNodes)
+
+        val store = FakeStore(
+            listOf(
+                screenRow(1, "snap-clip", 1_000, clippedNodes),
+                screenRow(2, "snap-full", 2_000, fullNodes),
+                laterClipped
+            )
+        )
+        val engine = FakeEngine { ok() }
+        val summary = runner(store) { EngineOpening.Opened(engine, 1, null) }.run { true }
+
+        assertEquals(OUTCOME_DONE, summary.outcome)
+        assertEquals(2, summary.calls) // snap-full (in session 1) + snap-later (in session 2)
+        assertEquals(1, summary.callsContained) // snap-clip contained in snap-full!
+        assertEquals(0, summary.callsDeduplicated)
+
+        val clipReading = readingsOf(store, 1).single()
+        assertEquals("snap-full", clipReading.calls.single().containedInSnapshotId)
+        assertEquals(0, clipReading.calls.single().containedInSegment)
+        assertTrue(clipReading.items.isEmpty())
+
+        val fullReading = readingsOf(store, 2).single()
+        assertNull(fullReading.calls.single().containedInSnapshotId)
+        assertEquals(1, fullReading.items.size)
     }
 }

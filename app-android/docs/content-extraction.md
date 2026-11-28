@@ -105,13 +105,21 @@ and CPU time and peak memory of a run cover only the extraction.
 - **One run at a time:** a lock file (`content_extraction/run.lock`), so a manual and a scheduled run
   never load two models.
 - **Per row** (oldest first, a batch of up to four snapshots): snapshots of configured apps with
-  `isSampled(snapshotId, sampleRate)` are extracted, one call per segment. Identical segments
-  within the same run (same app, template hash, normalized `rows` text without line numbers, and
-  clip flags) are extracted once and reused losslessly across snapshots/rows (`callsDeduplicated`,
-  `deduplicatedFromSnapshotId`/`deduplicatedFromSegment`; failed calls are never cached). The
-  readings and the row's flag are written in one transaction; a run stopped in the middle of a row
-  leaves the row for the next run. Each segment call and each handled row logs a progress line
-  (`WHALELog.i`).
+  `isSampled(snapshotId, sampleRate)` are extracted, one call per segment. Two deduplication tiers
+  run automatically:
+  - **Tier 1 (lossless exact):** identical segments within the same run (same app, template hash,
+    normalized `rows` text without line numbers, and clip flags) are extracted once and reused
+    losslessly across snapshots/rows (`callsDeduplicated`, `deduplicatedFromSnapshotId` /
+    `deduplicatedFromSegment`; failed calls are never cached).
+  - **Tier 2w (2-minute session-window strict subset containment):** consecutive rows within a
+    2-minute gap (up to 16 rows) are planned together so clipped scroll-in/scroll-out fragments
+    whose normalized lines (with `MM:SS` video timers masked) are a 100% strict subset of a fuller,
+    less-clipped segment in the same session skip the model call (`callsContained`,
+    `containedInSnapshotId` / `containedInSegment`). If the canonical superset call fails, the
+    runner falls back and extracts the subset segment normally.
+  Each row's readings and flag are written in one transaction as soon as all of its snapshots
+  resolve; a run stopped mid-session keeps all already-completed rows and leaves remaining rows for
+  the next run. Each segment call and each handled row logs a progress line (`WHALELog.i`).
 - **Generation:** LiteRT-LM, GPU first and CPU if the GPU engine can't be created; greedy
   (temperature 0), thinking off, output constrained to the JSON schema, 8192 tokens of context,
   at most 2048 output tokens. A fresh single-message conversation is used per call by default.

@@ -29,10 +29,13 @@ data class ExtractionCallRecord(
     val prefillTokensPerSecond: Double?,
     val decodeTokensPerSecond: Double?,
     val timeToFirstTokenSeconds: Double?,
-    /** non-null when reused from an identical segment already extracted in the same run */
+    /** non-null when reused from an identical segment already extracted in the same run (Tier 1) */
     val deduplicatedFromSnapshotId: String? = null,
     val deduplicatedFromSegment: Int? = null,
-    /** true when answered via a cloned prefilled-prefix conversation, null when deduplicated */
+    /** non-null when skipped because this segment's lines were a strict subset of a fuller view in the same session window (Tier 2w) */
+    val containedInSnapshotId: String? = null,
+    val containedInSegment: Int? = null,
+    /** true when answered via a cloned prefilled-prefix conversation, null when deduplicated/contained */
     val prefixCached: Boolean? = null
 )
 
@@ -104,8 +107,10 @@ data class ContentExtractionRunReading(
     val snapshotsExtracted: Int,
     val calls: Int,
     val callErrors: Int,
-    /** segment calls avoided by lossless exact deduplication within the run */
+    /** segment calls avoided by lossless exact deduplication within the run (Tier 1) */
     val callsDeduplicated: Int = 0,
+    /** segment calls avoided by strict subset containment within a 2-minute session window (Tier 2w) */
+    val callsContained: Int = 0,
     /** model calls answered from a cloned prefilled-prefix conversation */
     val callsPrefixCached: Int = 0,
     /** why prefix caching was disabled and fell back to full prompts, if it failed */
