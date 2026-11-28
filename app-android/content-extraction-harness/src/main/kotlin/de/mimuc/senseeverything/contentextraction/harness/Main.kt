@@ -3,10 +3,14 @@ package de.mimuc.senseeverything.contentextraction.harness
 import de.mimuc.senseeverything.contentextraction.ExtractionProfile
 import de.mimuc.senseeverything.contentextraction.Params
 import de.mimuc.senseeverything.contentextraction.PromptStyle
+import de.mimuc.senseeverything.contentextraction.SegmentCandidate
 import de.mimuc.senseeverything.contentextraction.normalizeItem
 import de.mimuc.senseeverything.contentextraction.planCalls
+import de.mimuc.senseeverything.contentextraction.planSessionContainment
+import de.mimuc.senseeverything.contentextraction.postprocess
 import de.mimuc.senseeverything.contentextraction.rawNodesFromJsonArray
 import de.mimuc.senseeverything.contentextraction.renderHintJson
+import de.mimuc.senseeverything.contentextraction.segmentNormalizedLines
 import de.mimuc.senseeverything.contentextraction.toTree
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -22,6 +26,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
 import java.time.Instant
@@ -33,6 +38,7 @@ private val compactJson = Json
 private data class ScreenInput(
     val snapshotId: String,
     val appPackage: String,
+    val timestamp: Long,
     val nodes: JsonArray
 )
 
@@ -177,10 +183,12 @@ private fun loadScreens(screensDir: File, filterIds: Set<String>?): List<ScreenI
             ScreenInput(
                 snapshotId = obj.getValue("snapshot_id").jsonPrimitive.content,
                 appPackage = obj.getValue("app_package").jsonPrimitive.content,
+                timestamp = obj["timestamp"]?.jsonPrimitive?.longOrNull ?: 0L,
                 nodes = obj.getValue("nodes").jsonArray
             )
         }
         .filter { filterIds == null || it.snapshotId in filterIds }
+        .let { list -> if (list.any { it.timestamp > 0L }) list.sortedWith(compareBy<ScreenInput> { it.timestamp }.thenBy { it.snapshotId }) else list }
 }
 
 private fun parseArgs(args: Array<String>): Map<String, String> {
@@ -236,6 +244,9 @@ private fun printUsage() {
           --max-num-tokens <n>      Context size (default: 8192)
           --max-output-tokens <n>   Max output tokens (default: 2048)
           --dedupe                  Enable Tier 1 lossless exact segment dedupe during the run
+          --tier2w                  Enable Tier 1 + Tier 2w 2-min session-window containment dedupe
+          --session-gap-ms <ms>     Tier 2w session gap threshold (default: 120000)
+          --max-session-snaps <n>   Tier 2w max snapshots per session window (default: 64, i.e. 16 rows × 4)
           --no-cache                Disable disk response cache (_cache_kt)
         """.trimIndent()
     )
@@ -331,45 +342,109 @@ fun main(args: Array<String>) {
 
     val runsDir = File(opts["runs-dir"] ?: error("--runs-dir is required"))
     val tag = opts["tag"] ?: "kt"
-    val useDedupe = opts["dedupe"] == "true"
+    val useTier2w = opts["tier2w"] == "true"
+    val useDedupe = useTier2w || opts["dedupe"] == "true"
+    val sessionGapMs = opts["session-gap-ms"]?.toLong() ?: 120_000L
+    val maxSessionSnaps = opts["max-session-snaps"]?.toInt() ?: 64
     val (backend, modelName) = buildBackend(opts, runsDir)
 
+    data class HarnessSeg(
+        val id: Int,
+        val screen: ScreenInput,
+        val call: de.mimuc.senseeverything.contentextraction.PlannedCall,
+        val normalizedLines: Set<String>,
+        val clipCount: Int
+    )
+
+    data class HarnessSegResult(
+        val items: List<JsonObject>,
+        val error: String?,
+        val succeeded: Boolean
+    )
+
     backend.use { eng ->
-        println("Loaded ${screens.size} screens; model=$modelName; profiles=${profiles.map { it.label }}")
+        println("Loaded ${screens.size} screens; model=$modelName; profiles=${profiles.map { it.label }}; dedupe=$useDedupe; tier2w=$useTier2w")
         for (profile in profiles) {
             val hints = loadHintsForProfile(apps, hintsTxtDir, hintsJsonDir, profile, p)
             val runDirName = "D__rows__${profile.label}__$tag"
             val runDir = File(runsDir, "$modelName/$runDirName").apply { mkdirs() }
             val predictions = linkedMapOf<String, JsonElement>()
+            val resolvedPredictions = linkedMapOf<String, JsonElement>()
             val promptHashes = linkedSetOf<String>()
             val dedupeCache = linkedMapOf<String, List<JsonObject>>()
 
             var totalCalls = 0
             var totalCached = 0
             var totalDeduped = 0
+            var totalContained = 0
             var totalErrors = 0
             var totalLatency = 0.0
             var totalPromptTokens = 0
             var totalCompletionTokens = 0
 
+            // Partition chronological screens into Android-equivalent session windows (<= maxSessionSnaps, gap <= sessionGapMs)
+            val windows: List<List<ScreenInput>> = if (!useTier2w) {
+                screens.map { listOf(it) }
+            } else {
+                val out = mutableListOf<MutableList<ScreenInput>>()
+                for (s in screens) {
+                    val cur = out.lastOrNull()
+                    if (cur == null || cur.size >= maxSessionSnaps || (s.timestamp > 0L && cur.last().timestamp > 0L && s.timestamp - cur.last().timestamp > sessionGapMs)) {
+                        out += mutableListOf(s)
+                    } else {
+                        cur += s
+                    }
+                }
+                out
+            }
+
             File(runDir, "transcripts.jsonl").bufferedWriter().use { tf ->
-                screens.forEachIndexed { idx, s ->
-                    val plan = planCalls(toTree(rawNodesFromJsonArray(s.nodes)), s.appPackage, hints[s.appPackage], p, profile)
-                    val items = mutableListOf<JsonObject>()
-                    val errors = mutableListOf<JsonObject>()
-
-                    for (call in plan.calls) {
-                        promptHashes += call.templateHash
-                        val dedupedItems = if (useDedupe) dedupeCache[call.dedupeKey] else null
-                        if (dedupedItems != null) {
-                            totalDeduped++
-                            dedupedItems.forEach { itObj ->
-                                items += normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(call.segmentIndex))))
-                            }
-                            continue
+                var screenCounter = 0
+                for (window in windows) {
+                    var nextId = 0
+                    val plannedScreens = window.map { s ->
+                        val plan = planCalls(toTree(rawNodesFromJsonArray(s.nodes)), s.appPackage, hints[s.appPackage], p, profile)
+                        val segs = plan.calls.map { call ->
+                            val seg = plan.screen.segments[call.segmentIndex]
+                            HarnessSeg(
+                                id = nextId++,
+                                screen = s,
+                                call = call,
+                                normalizedLines = segmentNormalizedLines(seg, p),
+                                clipCount = (if (seg.clippedTop) 1 else 0) + (if (seg.clippedBottom) 1 else 0)
+                            )
                         }
+                        Triple(s, plan, segs)
+                    }
+                    val allSegs = plannedScreens.flatMap { it.third }
+                    val segById = allSegs.associateBy { it.id }
+                    val containedBy = if (useTier2w) {
+                        planSessionContainment(
+                            allSegs.map { seg ->
+                                SegmentCandidate(
+                                    id = seg.id,
+                                    appPackage = seg.screen.appPackage,
+                                    templateHash = seg.call.templateHash,
+                                    dedupeKey = seg.call.dedupeKey,
+                                    timestamp = seg.screen.timestamp,
+                                    clipCount = seg.clipCount,
+                                    normalizedLines = seg.normalizedLines
+                                )
+                            }
+                        )
+                    } else {
+                        emptyMap()
+                    }
+                    val resolvedById = HashMap<Int, HarnessSegResult>()
+                    val forwardResolved = HashMap<Int, HarnessSegResult>()
 
-                        val res = eng.generate(call.prompt, profile.responseSchemaJson)
+                    fun runSeg(seg: HarnessSeg): HarnessSegResult {
+                        val exact = if (useDedupe && seg.call.dedupeKey.isNotEmpty()) dedupeCache[seg.call.dedupeKey] else null
+                        if (exact != null) {
+                            totalDeduped++
+                            return HarnessSegResult(exact, null, true)
+                        }
+                        val res = eng.generate(seg.call.prompt, profile.responseSchemaJson)
                         totalCalls++
                         if (res.cached) totalCached++
                         totalLatency += res.latencySeconds
@@ -378,24 +453,19 @@ fun main(args: Array<String>) {
 
                         val rawItems = res.parsed?.get("items") as? JsonArray
                         val errMsg = res.error ?: if (res.parsed != null && rawItems == null) "no items array in response" else null
-                        if (errMsg != null) {
-                            totalErrors++
-                            errors += buildJsonObject {
-                                put("segment", call.segmentIndex)
-                                put("error", errMsg)
+                        val parsedList = if (errMsg == null && rawItems != null) {
+                            rawItems.mapNotNull { it as? JsonObject }.also {
+                                if (useDedupe && seg.call.dedupeKey.isNotEmpty()) dedupeCache[seg.call.dedupeKey] = it
                             }
-                        } else if (rawItems != null) {
-                            val parsedList = rawItems.mapNotNull { it as? JsonObject }
-                            if (useDedupe) dedupeCache[call.dedupeKey] = parsedList
-                            parsedList.forEach { itObj ->
-                                items += normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(call.segmentIndex))))
-                            }
+                        } else {
+                            if (errMsg != null) totalErrors++
+                            emptyList()
                         }
 
                         val lineObj = buildJsonObject {
-                            put("snapshot_id", s.snapshotId)
-                            put("app_package", s.appPackage)
-                            put("segment", call.segmentIndex)
+                            put("snapshot_id", seg.screen.snapshotId)
+                            put("app_package", seg.screen.appPackage)
+                            put("segment", seg.call.segmentIndex)
                             put("request", res.request)
                             put("response", res.response ?: JsonPrimitive(res.rawText))
                             if (res.parsed != null) put("parsed", res.parsed) else put("parsed", kotlinx.serialization.json.JsonNull)
@@ -409,20 +479,117 @@ fun main(args: Array<String>) {
                         }
                         tf.write(compactJson.encodeToString(lineObj))
                         tf.newLine()
+                        return HarnessSegResult(parsedList, errMsg, errMsg == null)
                     }
 
-                    predictions[s.snapshotId] = buildJsonObject {
-                        put("app_package", s.appPackage)
-                        put("items", JsonArray(items))
-                        put("n_calls", plan.calls.size)
-                        put("errors", JsonArray(errors))
+                    for ((s, plan, segs) in plannedScreens) {
+                        screenCounter++
+                        val items = mutableListOf<JsonObject>()
+                        val resolvedItems = mutableListOf<JsonObject>()
+                        val errors = mutableListOf<JsonObject>()
+
+                        for (seg in segs) {
+                            promptHashes += seg.call.templateHash
+                            val already = forwardResolved.remove(seg.id)
+                            if (already != null) {
+                                if (already.error != null) {
+                                    errors += buildJsonObject {
+                                        put("segment", seg.call.segmentIndex)
+                                        put("error", already.error)
+                                    }
+                                } else {
+                                    already.items.forEach { itObj ->
+                                        val norm = normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(seg.call.segmentIndex))))
+                                        items += norm
+                                        resolvedItems += norm
+                                    }
+                                }
+                                continue
+                            }
+
+                            val exact = if (useDedupe && seg.call.dedupeKey.isNotEmpty()) dedupeCache[seg.call.dedupeKey] else null
+                            if (exact != null) {
+                                totalDeduped++
+                                resolvedById[seg.id] = HarnessSegResult(exact, null, true)
+                                exact.forEach { itObj ->
+                                    val norm = normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(seg.call.segmentIndex))))
+                                    items += norm
+                                    resolvedItems += norm
+                                }
+                                continue
+                            }
+
+                            val supId = containedBy[seg.id]
+                            if (supId != null) {
+                                val supSeg = segById.getValue(supId)
+                                val supRes = resolvedById[supId] ?: runSeg(supSeg).also {
+                                    resolvedById[supId] = it
+                                    forwardResolved[supId] = it
+                                }
+                                if (supRes.succeeded && postprocess(supRes.items).isNotEmpty()) {
+                                    totalContained++
+                                    supRes.items.forEach { itObj ->
+                                        resolvedItems += normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(seg.call.segmentIndex))))
+                                    }
+                                    val lineObj = buildJsonObject {
+                                        put("snapshot_id", s.snapshotId)
+                                        put("app_package", s.appPackage)
+                                        put("segment", seg.call.segmentIndex)
+                                        put("contained_in_snapshot_id", supSeg.screen.snapshotId)
+                                        put("contained_in_segment", supSeg.call.segmentIndex)
+                                        put("latency_s", 0.0)
+                                        put("cached", false)
+                                        put("usage", buildJsonObject {
+                                            put("prompt_tokens", 0)
+                                            put("completion_tokens", 0)
+                                        })
+                                    }
+                                    tf.write(compactJson.encodeToString(lineObj))
+                                    tf.newLine()
+                                    continue
+                                }
+                            }
+
+                            val res = runSeg(seg)
+                            resolvedById[seg.id] = res
+                            if (res.error != null) {
+                                errors += buildJsonObject {
+                                    put("segment", seg.call.segmentIndex)
+                                    put("error", res.error)
+                                }
+                            } else {
+                                res.items.forEach { itObj ->
+                                    val norm = normalizeItem(JsonObject(itObj + ("_segment" to JsonPrimitive(seg.call.segmentIndex))))
+                                    items += norm
+                                    resolvedItems += norm
+                                }
+                            }
+                        }
+
+                        predictions[s.snapshotId] = buildJsonObject {
+                            put("app_package", s.appPackage)
+                            put("items", JsonArray(items))
+                            put("n_calls", plan.calls.size)
+                            put("errors", JsonArray(errors))
+                        }
+                        resolvedPredictions[s.snapshotId] = buildJsonObject {
+                            put("app_package", s.appPackage)
+                            put("items", JsonArray(resolvedItems))
+                            put("n_calls", plan.calls.size)
+                            put("errors", JsonArray(errors))
+                        }
+                        if (screenCounter % 25 == 0 || screenCounter == screens.size) {
+                            val errNote = if (errors.isNotEmpty()) ", ${errors.size} errors" else ""
+                            println("  [$screenCounter/${screens.size}] ${s.snapshotId}: ${plan.calls.size} segs, ${items.size} items$errNote")
+                        }
                     }
-                    val errNote = if (errors.isNotEmpty()) ", ${errors.size} errors" else ""
-                    println("  [${idx + 1}/${screens.size}] ${s.snapshotId}: ${plan.calls.size} calls, ${items.size} items$errNote")
                 }
             }
 
             File(runDir, "predictions.json").writeText(prettyJson.encodeToString(JsonObject(predictions)))
+            if (useTier2w) {
+                File(runDir, "predictions_resolved.json").writeText(prettyJson.encodeToString(JsonObject(resolvedPredictions)))
+            }
             val configObj = buildJsonObject {
                 put("model_name", modelName)
                 put("model", eng.describeConfig)
@@ -435,6 +602,8 @@ fun main(args: Array<String>) {
                     put("include_chrome", profile.includeChrome)
                     put("compact_hints", profile.compactHints)
                     put("include_hint_example", profile.includeHintExample)
+                    put("dedupe", useDedupe)
+                    put("tier2w", useTier2w)
                 })
                 put("prompt_template_hashes", buildJsonArray { promptHashes.sorted().forEach { add(JsonPrimitive(it)) } })
                 put("hints_apps", buildJsonArray { hints.filterValues { !it.isNullOrEmpty() }.keys.sorted().forEach { add(JsonPrimitive(it)) } })
@@ -444,6 +613,7 @@ fun main(args: Array<String>) {
                     put("calls", totalCalls)
                     put("cached", totalCached)
                     put("deduped", totalDeduped)
+                    put("contained", totalContained)
                     put("errors", totalErrors)
                     put("latency_s", totalLatency)
                     put("prompt_tokens", totalPromptTokens)
@@ -452,7 +622,7 @@ fun main(args: Array<String>) {
             }
             File(runDir, "config.json").writeText(prettyJson.encodeToString(configObj))
             println(
-                "  -> $modelName/$runDirName: calls=$totalCalls (cached=$totalCached, deduped=$totalDeduped, errors=$totalErrors), " +
+                "  -> $modelName/$runDirName: calls=$totalCalls (cached=$totalCached, deduped=$totalDeduped, contained=$totalContained, errors=$totalErrors), " +
                         "ptok=$totalPromptTokens, ctok=$totalCompletionTokens, lat=${"%.1f".format(totalLatency)}s"
             )
         }

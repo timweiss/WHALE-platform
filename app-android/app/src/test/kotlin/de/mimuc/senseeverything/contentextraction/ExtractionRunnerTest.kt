@@ -393,4 +393,62 @@ class ExtractionRunnerTest {
         assertNull(fullReading.calls.single().containedInSnapshotId)
         assertEquals(1, fullReading.items.size)
     }
+
+    @Test
+    fun tier2wBackwardContainmentDoesNotDoubleCountAndFallsBackOnEmptySuperset() {
+        fun screenRow(id: Int, snapshotId: String, ts: Long, nodes: JSONArray): StoredRow {
+            val batch = JSONObject().put("timestamp", ts).put("count", 1).put("snapshots", JSONArray().put(
+                JSONObject().put("snapshotId", snapshotId).put("timestamp", ts).put("appPackage", feedApp)
+                    .put("framework", "VIEW").put("skeleton", JSONObject().put("signature", "s").put("nodes", nodes))
+            ))
+            val gz = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(batch.toString().toByteArray()) } }
+            return StoredRow(id, Base64.getEncoder().encodeToString(gz.toByteArray()))
+        }
+        fun node(id: Int, parentId: Int?, type: String, text: String?, y: Double, h: Double, scrollable: Boolean = false) =
+            JSONObject().put("id", id).put("parentId", parentId).put("type", type)
+                .put("text", text ?: JSONObject.NULL).put("contentDescription", JSONObject.NULL)
+                .put("relativeX", 0.0).put("relativeY", y).put("relativeWidth", 1.0).put("relativeHeight", h)
+                .put("scrollable", scrollable)
+
+        val fullNodes = JSONArray()
+            .put(node(0, -1, "LIST", null, 0.0, 1.0, scrollable = true))
+            .put(node(1, 0, "CONTAINER", null, 0.1, 0.4))
+            .put(node(2, 1, "TEXT", "anna.k", 0.1, 0.1))
+            .put(node(3, 1, "TEXT", "First snow today!", 0.25, 0.1))
+        val clippedNodes = JSONArray()
+            .put(node(0, -1, "LIST", null, 0.0, 1.0, scrollable = true))
+            .put(node(1, 0, "CONTAINER", null, 0.9, 0.1))
+            .put(node(2, 1, "TEXT", "anna.k", 0.9, 0.1))
+
+        // Case 1: Backward containment (full arrives BEFORE clipped) must NOT increment callsDeduplicated
+        val store1 = FakeStore(listOf(screenRow(1, "snap-full", 1_000, fullNodes), screenRow(2, "snap-clip", 2_000, clippedNodes)))
+        val callsSeen = mutableListOf<CallProgress>()
+        val s1 = ExtractionRunner(
+            config, store1, state, { EngineOpening.Opened(FakeEngine { ok() }, 1, null) }, runId = "r1",
+            now = { 42 }, onCallFinished = { callsSeen += it }
+        ).run { true }
+        assertEquals(1, s1.calls)
+        assertEquals(0, s1.callsDeduplicated)
+        assertEquals(1, s1.callsContained)
+        assertEquals(2, callsSeen.size)
+
+        // Case 2: Empty-output superset falls back to extracting the subset
+        val store2 = FakeStore(listOf(screenRow(1, "snap-full", 1_000, fullNodes), screenRow(2, "snap-clip", 2_000, clippedNodes)))
+        val emptyThenOk = FakeEngine { i ->
+            if (i == 0) EngineCall("""{"items": []}""", null, wallMs = 1) else ok()
+        }
+        val s2 = runner(store2) { EngineOpening.Opened(emptyThenOk, 1, null) }.run { true }
+        assertEquals(2, s2.calls)
+        assertEquals(0, s2.callsContained)
+        assertEquals(1, readingsOf(store2, 2).single().items.size)
+
+        // Case 3: More-clipped superset never absorbs a less-clipped segment
+        val contained = planSessionContainment(
+            listOf(
+                SegmentCandidate(0, feedApp, "h", "k0", 1_000L, clipCount = 1, normalizedLines = setOf("a", "b")),
+                SegmentCandidate(1, feedApp, "h", "k1", 2_000L, clipCount = 2, normalizedLines = setOf("a", "b", "c", "d"))
+            )
+        )
+        assertTrue(contained.isEmpty())
+    }
 }

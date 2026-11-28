@@ -405,7 +405,8 @@ class ExtractionRunner(
             )
         }
         val containedBy = planSessionContainment(candidates)
-        val preResolved = HashMap<Int, ResolvedSegment>()
+        val resolvedById = HashMap<Int, ResolvedSegment>()
+        val forwardResolved = HashMap<Int, ResolvedSegment>()
 
         for (plannedRow in window) {
             if (!shouldContinue()) return false
@@ -425,7 +426,7 @@ class ExtractionRunner(
                 val calls = mutableListOf<ExtractionCallRecord>()
                 for (entry in plannedSnap.entries) {
                     if (!shouldContinue()) return false
-                    val existing = preResolved.remove(entry.id)
+                    val existing = forwardResolved.remove(entry.id)
                     if (existing != null) {
                         existing.parsedItems.forEach {
                             items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
@@ -438,6 +439,7 @@ class ExtractionRunner(
                     val exactCached = if (entry.call.dedupeKey.isNotEmpty()) segmentCache[entry.call.dedupeKey] else null
                     if (exactCached != null) {
                         val res = recordTier1Hit(entry, exactCached, summary)
+                        resolvedById[entry.id] = res
                         res.parsedItems.forEach {
                             items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
                         }
@@ -449,11 +451,12 @@ class ExtractionRunner(
                     val supId = containedBy[entry.id]
                     if (supId != null) {
                         val supEntry = entryById.getValue(supId)
-                        val supRes = preResolved.getOrPut(supId) {
-                            executeSegment(supEntry, engine, summary, segmentCache)
+                        val supRes = resolvedById[supId] ?: executeSegment(supEntry, engine, summary, segmentCache).also {
+                            resolvedById[supId] = it
+                            forwardResolved[supId] = it
                         }
                         if (!shouldContinue()) return false
-                        if (supRes.succeeded) {
+                        if (supRes.succeeded && postprocess(supRes.parsedItems).isNotEmpty()) {
                             summary.callsContained++
                             calls += ExtractionCallRecord(
                                 segment = entry.call.segmentIndex,
@@ -494,6 +497,7 @@ class ExtractionRunner(
                     }
 
                     val res = executeSegment(entry, engine, summary, segmentCache)
+                    resolvedById[entry.id] = res
                     res.parsedItems.forEach {
                         items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
                     }

@@ -50,10 +50,11 @@ fun planSessionContainment(candidates: List<SegmentCandidate>): Map<Int, Int> {
     val byGroup = candidates.groupBy { it.appPackage to it.templateHash }
     for ((_, group) in byGroup) {
         if (group.size <= 1) continue
-        // Largest line set first, then fewest clipped edges, then chronological / stable id order.
+        // Least-clipped first (so a 2-edge-clipped multi-item splice never swallows a cleaner
+        // 0/1-clipped segment), then largest line set, then chronological / stable id order.
         val ordered = group.sortedWith(
-            compareByDescending<SegmentCandidate> { it.normalizedLines.size }
-                .thenBy { it.clipCount }
+            compareBy<SegmentCandidate> { it.clipCount }
+                .thenByDescending { it.normalizedLines.size }
                 .thenBy { it.timestamp }
                 .thenBy { it.id }
         )
@@ -65,6 +66,7 @@ fun planSessionContainment(candidates: List<SegmentCandidate>): Map<Int, Int> {
             if (cand.dedupeKey.isNotEmpty() && cand.dedupeKey in canonicalExactKeys) continue
             val sup = canonicals.firstOrNull { prev ->
                 prev.dedupeKey != cand.dedupeKey &&
+                        prev.clipCount <= cand.clipCount &&
                         cand.normalizedLines.size <= prev.normalizedLines.size &&
                         cand.normalizedLines.all { it in prev.normalizedLines }
             }

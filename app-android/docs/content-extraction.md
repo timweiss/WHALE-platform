@@ -114,9 +114,10 @@ and CPU time and peak memory of a run cover only the extraction.
   - **Tier 2w (2-minute session-window strict subset containment):** consecutive rows within a
     2-minute gap (up to 16 rows) are planned together so clipped scroll-in/scroll-out fragments
     whose normalized lines (with `MM:SS` video timers masked) are a 100% strict subset of a fuller,
-    less-clipped segment in the same session skip the model call (`callsContained`,
-    `containedInSnapshotId` / `containedInSegment`). If the canonical superset call fails, the
-    runner falls back and extracts the subset segment normally.
+    no-more-clipped (`clipCount <= subset.clipCount`) segment in the same session skip the model
+    call (`callsContained`, `containedInSnapshotId` / `containedInSegment`). If the canonical
+    superset call fails or yields zero content items, the runner falls back and extracts the subset
+    segment normally.
   Each row's readings and flag are written in one transaction as soon as all of its snapshots
   resolve; a run stopped mid-session keeps all already-completed rows and leaves remaining rows for
   the next run. Each segment call and each handled row logs a progress line (`WHALELog.i`).
