@@ -47,10 +47,16 @@ private fun clipMarks(seg: Segment): String =
     ).joinToString(" ")
 
 /**
- * Whole screen, or only the given segments (0-based) plus chrome, for one call per segment. Line
- * numbers stay the same as in the full serialization, so they can be compared across calls.
+ * Whole screen, or only the given segments (0-based) plus optional chrome, for one call per
+ * segment. Line numbers stay the same as in the full serialization, so they can be compared across
+ * calls.
  */
-fun serialize(screen: Screen, p: Params, segmentIndices: Set<Int>? = null): String {
+fun serialize(
+    screen: Screen,
+    p: Params,
+    segmentIndices: Set<Int>? = null,
+    includeChrome: Boolean = true
+): String {
     val out = mutableListOf<String>()
     var k = 0
 
@@ -61,7 +67,7 @@ fun serialize(screen: Screen, p: Params, segmentIndices: Set<Int>? = null): Stri
         }
     }
 
-    if (screen.chrome.isNotEmpty()) {
+    if (includeChrome && screen.chrome.isNotEmpty()) {
         out.add("SCREEN CHROME")
         emit(screen.chrome)
     }

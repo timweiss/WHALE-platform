@@ -81,15 +81,6 @@ class LiteRtExtractionEngine private constructor(
         const val MAX_NUM_TOKENS = 8192
         const val MAX_OUTPUT_TOKENS = 2048
 
-        /**
-         * Same schema as [RESPONSE_SCHEMA_JSON] plus `"additionalProperties": false` on the root
-         * and item objects (leaving `additional_metadata` open). Without it, LiteRT-LM's LLGuidance
-         * grammar allows a comma after `"items": [...]`, after which `}` is forbidden and greedy
-         * decoding can lock into an infinite `\n    ` whitespace loop until [MAX_OUTPUT_TOKENS].
-         */
-        internal const val STRICT_RESPONSE_SCHEMA_JSON =
-            """{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content_type": {"type": "string", "enum": ["post", "video", "reel", "story", "story_tray_profile", "profile", "suggested_profile", "comment", "chat_message", "other"]}, "username": {"type": ["string", "null"]}, "display_name": {"type": ["string", "null"]}, "caption": {"type": ["string", "null"]}, "caption_truncated": {"type": "boolean"}, "is_advertisement": {"type": "boolean"}, "like_count": {"type": ["integer", "null"]}, "comment_count": {"type": ["integer", "null"]}, "share_count": {"type": ["integer", "null"]}, "bookmark_count": {"type": ["integer", "null"]}, "post_date": {"type": ["string", "null"]}, "incomplete": {"type": "boolean"}, "additional_metadata": {"type": "object"}}, "required": ["content_type", "username", "display_name", "caption", "caption_truncated", "is_advertisement", "like_count", "comment_count", "share_count", "bookmark_count", "post_date", "incomplete", "additional_metadata"], "additionalProperties": false}}}, "required": ["items"], "additionalProperties": false}"""
-
         /** GPU first, CPU if the GPU engine can't be created; null cacheDir keeps LiteRT-LM's default. */
         fun open(modelFile: File, cacheDir: File?, enablePrefixCache: Boolean = false): EngineOpening {
             // read when an engine is created
@@ -231,8 +222,9 @@ class LiteRtExtractionEngine private constructor(
                                 .joinToString("") { it.text }
                             val shouldAbort = synchronized(buffer) {
                                 buffer.append(chunk)
-                                if (runawayReason == null && loopDetector.feed(chunk)) {
-                                    runawayReason = "runaway whitespace loop (>${RunawayLoopDetector.DEFAULT_MAX_WHITESPACE} consecutive whitespace chars)"
+                                val reason = if (runawayReason == null) loopDetector.feedReason(chunk) else null
+                                if (reason != null) {
+                                    runawayReason = reason
                                     true
                                 } else {
                                     false
@@ -328,33 +320,5 @@ class LiteRtExtractionEngine private constructor(
     override fun close() {
         clearPrefixCache()
         engine.close()
-    }
-}
-
-/**
- * Detects greedy constrained-decoding whitespace loops (e.g. endless `\n    `) during streaming so
- * the call can be aborted in seconds instead of burning the entire [LiteRtExtractionEngine.MAX_OUTPUT_TOKENS]
- * budget.
- */
-internal class RunawayLoopDetector(
-    private val maxConsecutiveWhitespace: Int = DEFAULT_MAX_WHITESPACE
-) {
-    companion object {
-        const val DEFAULT_MAX_WHITESPACE = 80
-    }
-
-    private var consecutiveWhitespace = 0
-
-    /** Returns true once a runaway whitespace run reaches [maxConsecutiveWhitespace] characters. */
-    fun feed(chunk: String): Boolean {
-        for (ch in chunk) {
-            if (ch.isWhitespace()) {
-                consecutiveWhitespace++
-                if (consecutiveWhitespace >= maxConsecutiveWhitespace) return true
-            } else {
-                consecutiveWhitespace = 0
-            }
-        }
-        return false
     }
 }

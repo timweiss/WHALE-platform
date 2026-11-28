@@ -328,7 +328,7 @@ class ExtractionRunnerTest {
 
     @Test
     fun strictResponseSchemaDisallowsAdditionalPropertiesOnRootAndItem() {
-        val root = JSONObject(LiteRtExtractionEngine.STRICT_RESPONSE_SCHEMA_JSON)
+        val root = JSONObject(STRICT_RESPONSE_SCHEMA_JSON)
         assertFalse(root.getBoolean("additionalProperties"))
         val item = root.getJSONObject("properties").getJSONObject("items").getJSONObject("items")
         assertFalse(item.getBoolean("additionalProperties"))
