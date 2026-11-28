@@ -123,6 +123,8 @@
     <string name="screenshot_rating_rated">Bewertet</string>
     <string name="screenshot_rating_previous">Vorheriger Screenshot</string>
     <string name="screenshot_rating_next">Nächster Screenshot</string>
+    <string name="screenshot_rating_expand_preview">Screenshot vergrößern</string>
+    <string name="screenshot_rating_close_preview">Screenshot-Vorschau schließen</string>
     <string name="screenshot_rating_done_instruction">Vielen Dank! Bitte fahren Sie mit dem nächsten Schritt fort.</string>
     <plurals name="screenshot_rating_left">
         <item quantity="one">Noch %d offen</item>

@@ -62,14 +62,16 @@ class SocialNetworkRatingViewModel @AssistedInject constructor(
     private val database: AppDatabase,
     @Assisted val element: SocialNetworkRatingElement,
     @Assisted val value: Map<Int, Map<Int, ElementValue>>,
-    @Assisted val onValueChange: (Map<Int, Map<Int, ElementValue>>) -> Unit
+    @Assisted("onValueChange") val onValueChange: (Map<Int, Map<Int, ElementValue>>) -> Unit,
+    @Assisted("onProgressSaved") val onProgressSaved: (Map<Int, Map<Int, ElementValue>>) -> Unit
 ) : AndroidViewModel(application) {
     @AssistedFactory
     interface Factory {
         fun create(
             element: SocialNetworkRatingElement,
             value: Map<Int, Map<Int, ElementValue>>,
-            onValueChange: (Map<Int, Map<Int, ElementValue>>) -> Unit
+            @Assisted("onValueChange") onValueChange: (Map<Int, Map<Int, ElementValue>>) -> Unit,
+            @Assisted("onProgressSaved") onProgressSaved: (Map<Int, Map<Int, ElementValue>>) -> Unit
         ): SocialNetworkRatingViewModel
     }
 
@@ -118,7 +120,7 @@ class SocialNetworkRatingViewModel @AssistedInject constructor(
         _ratingValues.value = _ratingValues.value.toMutableMap().apply {
             put(contactId, value)
         }
-        onValueChange(_ratingValues.value)
+        onProgressSaved(_ratingValues.value)
     }
 }
 
@@ -127,9 +129,10 @@ fun SocialNetworkRatingElementComponent(
     element: SocialNetworkRatingElement,
     value: Map<Int, Map<Int, ElementValue>>,
     onValueChange: (Map<Int, Map<Int, ElementValue>>) -> Unit,
+    onProgressSaved: (Map<Int, Map<Int, ElementValue>>) -> Unit = onValueChange,
 ) {
     val viewModel = hiltViewModel<SocialNetworkRatingViewModel, SocialNetworkRatingViewModel.Factory> { factory ->
-        factory.create(element, value, onValueChange)
+        factory.create(element, value, onValueChange, onProgressSaved)
     }
 
     val contacts by viewModel.contacts.collectAsState()

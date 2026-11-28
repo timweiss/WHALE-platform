@@ -124,6 +124,11 @@ open class ElementValue(val elementId: Int, val elementName: String, val element
                 QuestionnaireElementType.QUANTITY_ENTRY -> QuantityEntryValue(
                     elementId, elementName, valueJson.getString("value")
                 )
+                QuestionnaireElementType.TEXT_VIEW,
+                QuestionnaireElementType.LIKERT_SCALE_LABEL,
+                QuestionnaireElementType.EXTERNAL_QUESTIONNAIRE_LINK -> ElementValue(
+                    elementId, elementName, elementType
+                )
                 else -> ElementValue(elementId, elementName, QuestionnaireElementType.MALFORMED)
             }.also { value ->
                 json.optJSONObject("answerTime")?.let {

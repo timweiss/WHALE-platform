@@ -21,16 +21,21 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,7 +73,8 @@ class ScreenshotRatingViewModel @AssistedInject constructor(
     /** the pending questionnaire's context, names the period to rate */
     @Assisted val contextJson: String?,
     @Assisted val value: Map<String, Map<Int, ElementValue>>,
-    @Assisted val onValueChange: (Map<String, Map<Int, ElementValue>>) -> Unit
+    @Assisted("onValueChange") val onValueChange: (Map<String, Map<Int, ElementValue>>) -> Unit,
+    @Assisted("onProgressSaved") val onProgressSaved: (Map<String, Map<Int, ElementValue>>) -> Unit
 ) : AndroidViewModel(application) {
     @AssistedFactory
     interface Factory {
@@ -76,7 +82,8 @@ class ScreenshotRatingViewModel @AssistedInject constructor(
             element: ScreenshotRatingElement,
             contextJson: String?,
             value: Map<String, Map<Int, ElementValue>>,
-            onValueChange: (Map<String, Map<Int, ElementValue>>) -> Unit
+            @Assisted("onValueChange") onValueChange: (Map<String, Map<Int, ElementValue>>) -> Unit,
+            @Assisted("onProgressSaved") onProgressSaved: (Map<String, Map<Int, ElementValue>>) -> Unit
         ): ScreenshotRatingViewModel
     }
 
@@ -109,10 +116,11 @@ class ScreenshotRatingViewModel @AssistedInject constructor(
             WHALELog.w(TAG, "Not rating ${unmapped.size} screenshots, no questionnaire for ${unmapped.map { it.packageName }.distinct()}")
         }
 
-        // if not saved, prefill empty so we can validate
-        if (_ratingValues.value.isEmpty()) {
-            _ratingValues.value = rateable.associate { it.snapshotId to emptyMap() }
-            onValueChange(_ratingValues.value)
+        // prefill any unrated screenshots so validation requires every rateable screenshot
+        val merged = mergeRateableRatings(rateable, _ratingValues.value)
+        if (merged.keys != _ratingValues.value.keys) {
+            _ratingValues.value = merged
+            onValueChange(merged)
         }
         _ratingQuestionnaires.value = questionnaires
         // before the list, so the first screen shown is already the right one
@@ -137,10 +145,10 @@ class ScreenshotRatingViewModel @AssistedInject constructor(
             dataStoreManager.getQuestionnaireById(questionnaireId)?.let { packageName to it }
         }.toMap()
 
-    /** Stores the rating and moves on to the next unrated screenshot, or the summary if there is none. */
+    /** Stores the rating, persists progress, and moves on to the next unrated screenshot, or the summary if there is none. */
     fun saveRating(snapshotId: String, value: Map<Int, ElementValue>) {
         _ratingValues.value = _ratingValues.value + (snapshotId to value)
-        onValueChange(_ratingValues.value)
+        onProgressSaved(_ratingValues.value)
 
         val screenshots = _screenshots.value ?: return
         val saved = screenshots.indexOfFirst { it.snapshotId == snapshotId }
@@ -174,6 +182,13 @@ internal fun nextUnratedIndex(
     return order.firstOrNull { !isRated(values, screenshots[it].snapshotId) } ?: screenshots.size
 }
 
+/** Ensures every rateable screenshot has an entry while preserving already-saved ratings. */
+internal fun mergeRateableRatings(
+    rateable: List<ScreenshotReference>,
+    existing: Map<String, Map<Int, ElementValue>>
+): Map<String, Map<Int, ElementValue>> =
+    rateable.associate { it.snapshotId to existing[it.snapshotId].orEmpty() }
+
 /** The summary can only be reached once every screenshot is rated. */
 internal fun lastNavigableIndex(
     screenshots: List<ScreenshotReference>,
@@ -185,12 +200,13 @@ fun ScreenshotRatingElementComponent(
     element: ScreenshotRatingElement,
     value: Map<String, Map<Int, ElementValue>>,
     onValueChange: (Map<String, Map<Int, ElementValue>>) -> Unit,
+    onProgressSaved: (Map<String, Map<Int, ElementValue>>) -> Unit = onValueChange,
 ) {
     val contextJson = LocalPendingQuestionnaire.current?.contextJson
     val viewModel = hiltViewModel<ScreenshotRatingViewModel, ScreenshotRatingViewModel.Factory>(
         key = "screenshot_rating_${element.id}"
     ) { factory ->
-        factory.create(element, contextJson, value, onValueChange)
+        factory.create(element, contextJson, value, onValueChange, onProgressSaved)
     }
 
     val screenshots by viewModel.screenshots.collectAsState()
@@ -209,15 +225,27 @@ fun ScreenshotRatingElementComponent(
         // Save sits below the questions, so the next screenshot would otherwise start scrolled to its bottom
         val headerRequester = remember { BringIntoViewRequester() }
         var shownIndex by rememberSaveable { mutableIntStateOf(index) }
+        var isScrollingToHeader by remember { mutableStateOf(false) }
         LaunchedEffect(index) {
             // not on first display, the element may be further down in the questionnaire
             if (index != shownIndex) {
                 shownIndex = index
-                headerRequester.bringIntoView()
+                isScrollingToHeader = true
+                try {
+                    headerRequester.bringIntoView()
+                } finally {
+                    isScrollingToHeader = false
+                }
             }
         }
 
-        Column {
+        var sectionBottom by remember { mutableFloatStateOf(0f) }
+
+        Column(
+            modifier = Modifier.onGloballyPositioned { coords ->
+                sectionBottom = coords.positionInRoot().y + coords.size.height
+            }
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth().bringIntoViewRequester(headerRequester),
                 verticalAlignment = Alignment.CenterVertically
@@ -263,6 +291,40 @@ fun ScreenshotRatingElementComponent(
                 val screenshot = loaded[index]
                 // separate state per screenshot, so nothing remembered carries over to the next one
                 key(screenshot.snapshotId) {
+                    val imageState = rememberDecodedScreenshot(screenshot)
+                    val loadedBitmap = (imageState as? ScreenshotImageState.Loaded)?.image
+                    val floatingController = LocalFloatingScreenshotController.current
+                    var imageTop by remember { mutableFloatStateOf(0f) }
+                    var imageHeight by remember { mutableFloatStateOf(0f) }
+
+                    if (floatingController != null) {
+                        LaunchedEffect(
+                            screenshot.snapshotId,
+                            loadedBitmap,
+                            imageTop,
+                            imageHeight,
+                            sectionBottom,
+                            floatingController.viewportTop,
+                            isScrollingToHeader
+                        ) {
+                            if (isScrollingToHeader) {
+                                floatingController.clear(screenshot.snapshotId)
+                            } else {
+                                floatingController.update(
+                                    snapshotId = screenshot.snapshotId,
+                                    label = screenshot.label(),
+                                    bitmap = loadedBitmap,
+                                    imageTop = imageTop,
+                                    imageHeight = imageHeight,
+                                    sectionBottom = sectionBottom
+                                )
+                            }
+                        }
+                        DisposableEffect(screenshot.snapshotId) {
+                            onDispose { floatingController.clear(screenshot.snapshotId) }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -282,7 +344,14 @@ fun ScreenshotRatingElementComponent(
                             )
                         }
                     }
-                    ScreenshotImage(screenshot)
+                    ScreenshotImage(
+                        screenshot = screenshot,
+                        state = imageState,
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            imageTop = coords.positionInRoot().y
+                            imageHeight = coords.size.height.toFloat()
+                        }
+                    )
                     QuestionnaireHost(
                         // only screenshots with a questionnaire are listed
                         questionnaire = questionnaires.getValue(screenshot.packageName),

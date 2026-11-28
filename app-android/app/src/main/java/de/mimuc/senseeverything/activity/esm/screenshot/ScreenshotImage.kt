@@ -26,36 +26,48 @@ import java.io.File
 
 private val MAX_HEIGHT = 480.dp
 
-private sealed interface ImageState {
-    object Loading : ImageState
-    object Unavailable : ImageState
-    data class Loaded(val image: ImageBitmap) : ImageState
+sealed interface ScreenshotImageState {
+    object Loading : ScreenshotImageState
+    object Unavailable : ScreenshotImageState
+    data class Loaded(val image: ImageBitmap) : ScreenshotImageState
 }
 
 /**
- * Decodes the image when it enters the composition. The bitmap is only referenced from here, so it can
- * be freed once the image leaves the composition (its accordion item is collapsed).
+ * Decodes the image when it enters the composition. The bitmap is only referenced from here (and
+ * transiently by the floating miniature while this item is shown), so it can be freed once the
+ * image leaves the composition.
  */
 @Composable
-fun ScreenshotImage(screenshot: ScreenshotReference) {
-    val state by produceState<ImageState>(ImageState.Loading, screenshot.image) {
+fun rememberDecodedScreenshot(screenshot: ScreenshotReference): ScreenshotImageState {
+    val state by produceState<ScreenshotImageState>(ScreenshotImageState.Loading, screenshot.image) {
         value = withContext(Dispatchers.IO) { decode(screenshot.image) }
-            ?.let { ImageState.Loaded(it) }
-            ?: ImageState.Unavailable
+            ?.let { ScreenshotImageState.Loaded(it) }
+            ?: ScreenshotImageState.Unavailable
     }
+    return state
+}
 
-    when (val current = state) {
+@Composable
+fun ScreenshotImage(
+    screenshot: ScreenshotReference,
+    state: ScreenshotImageState = rememberDecodedScreenshot(screenshot),
+    modifier: Modifier = Modifier
+) {
+    when (state) {
         // reserves the space, so the questions below don't jump when the image appears
-        is ImageState.Loading -> Box(Modifier.fillMaxWidth().height(MAX_HEIGHT), Alignment.Center) {
+        is ScreenshotImageState.Loading -> Box(modifier.fillMaxWidth().height(MAX_HEIGHT), Alignment.Center) {
             CircularProgressIndicator()
         }
 
-        is ImageState.Unavailable -> Text(stringResource(R.string.screenshot_rating_image_unavailable))
+        is ScreenshotImageState.Unavailable -> Text(
+            stringResource(R.string.screenshot_rating_image_unavailable),
+            modifier = modifier
+        )
 
-        is ImageState.Loaded -> Image(
-            bitmap = current.image,
+        is ScreenshotImageState.Loaded -> Image(
+            bitmap = state.image,
             contentDescription = screenshot.label(),
-            modifier = Modifier.fillMaxWidth().heightIn(max = MAX_HEIGHT),
+            modifier = modifier.fillMaxWidth().heightIn(max = MAX_HEIGHT),
             contentScale = ContentScale.Fit
         )
     }

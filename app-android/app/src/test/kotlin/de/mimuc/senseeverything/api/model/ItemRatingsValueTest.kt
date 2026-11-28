@@ -59,4 +59,26 @@ class ItemRatingsValueTest {
         })
         assertEquals(0, ratings.getJSONObject("5").length())
     }
+
+    @Test
+    fun displayOnlyElementsInsideRatingsKeepTheirTypeAcrossRoundTrip() {
+        val value = ScreenshotRatingValue(
+            7, "screenshots",
+            mapOf(
+                "a-uuid" to mapOf(
+                    1 to ElementValue(1, "prompt", QuestionnaireElementType.TEXT_VIEW),
+                    2 to ElementValue(2, "scale_labels", QuestionnaireElementType.LIKERT_SCALE_LABEL),
+                    3 to RadioGroupValue(3, "mood", 4)
+                )
+            )
+        )
+
+        val json = ElementValue.valueMapToJson(mapOf(7 to value)).toString()
+        val restored = ElementValue.valueMapFromJson(JSONArray(json)).getValue(7) as ScreenshotRatingValue
+        val itemAnswers = restored.values.getValue("a-uuid")
+
+        assertEquals(QuestionnaireElementType.TEXT_VIEW, itemAnswers.getValue(1).elementType)
+        assertEquals(QuestionnaireElementType.LIKERT_SCALE_LABEL, itemAnswers.getValue(2).elementType)
+        assertEquals(4, (itemAnswers.getValue(3) as RadioGroupValue).value)
+    }
 }

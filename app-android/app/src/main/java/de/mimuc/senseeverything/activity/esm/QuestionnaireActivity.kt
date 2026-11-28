@@ -49,12 +49,15 @@ import de.mimuc.senseeverything.service.esm.clearReminderNotification
 import de.mimuc.senseeverything.service.accessibility.keepApprovedScreenshots
 import de.mimuc.senseeverything.workers.enqueueQuestionnaireUploadWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.util.UUID
@@ -112,6 +115,9 @@ class QuestionnaireViewModel @Inject constructor(
     // Flag to track if this instance is completing the questionnaire locally
     // Prevents the Flow observer from auto-closing when this instance completes
     private var isCompletingLocally = false
+
+    // Serializes incremental progress writes and final completion so they cannot race or overwrite COMPLETED
+    private val persistenceMutex = Mutex()
 
     init {
         _isLoading.value = true
@@ -198,9 +204,9 @@ class QuestionnaireViewModel @Inject constructor(
                 "Questionnaire",
                 "Loaded questionnaire by trigger id: $triggerId, name: ${questionnaire.questionnaire.name}"
             )
-        }
 
-        startQuestionnaireObservation(pqId, activity)
+            startQuestionnaireObservation(pqId, activity)
+        }
     }
 
     /**
@@ -376,12 +382,19 @@ class QuestionnaireViewModel @Inject constructor(
         saveQuestionnaire(context)
     }
 
-    fun stepChanged(page: Int, values: Map<Int, ElementValue>, context: Context) {
-        WHALELog.i("QuestionnaireViewModel", "Step changed to page $page")
+    fun saveProgress(page: Int, values: Map<Int, ElementValue>) {
+        WHALELog.i("QuestionnaireViewModel", "Saving progress at page $page")
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val pq = _pendingQuestionnaire.value
-            pq?.update(database, answerValues(values), page)
+        // NonCancellable ensures an in-flight save finishes even if the user closes the activity immediately after pressing save
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            persistenceMutex.withLock {
+                if (isCompletingLocally) return@withLock
+                val pq = _pendingQuestionnaire.value ?: return@withLock
+                if (pq.status == PendingQuestionnaireStatus.COMPLETED) return@withLock
+                val updated = pq.copy()
+                updated.update(database, answerValues(values), page)
+                _pendingQuestionnaire.value = updated
+            }
         }
     }
 
@@ -392,31 +405,36 @@ class QuestionnaireViewModel @Inject constructor(
             val studyId = dataStoreManager.studyIdFlow.first()
             val token = dataStoreManager.tokenFlow.first()
 
-            val pendingQuestionnaire = _pendingQuestionnaire.value
-            if (pendingQuestionnaire == null) {
-                WHALELog.e("Questionnaire", "No pending questionnaire to save to")
-                return@launch
-            }
+            val completedPendingQuestionnaire = persistenceMutex.withLock {
+                val pendingQuestionnaire = _pendingQuestionnaire.value
+                if (pendingQuestionnaire == null) {
+                    WHALELog.e("Questionnaire", "No pending questionnaire to save to")
+                    return@launch
+                }
 
-            // Set flag before marking completed to prevent self-triggered auto-close
-            isCompletingLocally = true
+                // Set flag before marking completed to prevent self-triggered auto-close
+                isCompletingLocally = true
 
-            // before completing: a completed rating's period, with its images, may be deleted
-            val screenshotRatingElements = questionnaire.value.elements.filterIsInstance<ScreenshotRatingElement>()
-            if (screenshotRatingElements.any()) {
-                keepApprovedScreenshots(
-                    context.applicationContext,
-                    database,
-                    dataStoreManager,
-                    pendingQuestionnaire.contextJson,
-                    screenshotRatingElements,
-                    elementValues.value
-                )
-            }
+                // before completing: a completed rating's period, with its images, may be deleted
+                val screenshotRatingElements = questionnaire.value.elements.filterIsInstance<ScreenshotRatingElement>()
+                if (screenshotRatingElements.any()) {
+                    keepApprovedScreenshots(
+                        context.applicationContext,
+                        database,
+                        dataStoreManager,
+                        pendingQuestionnaire.contextJson,
+                        screenshotRatingElements,
+                        elementValues.value
+                    )
+                }
 
-            withContext(Dispatchers.IO) {
-                pendingQuestionnaire.markCompleted(database, answerValues(elementValues.value))
-                clearReminderNotification(context, database, pendingQuestionnaireId)
+                val updated = pendingQuestionnaire.copy()
+                withContext(Dispatchers.IO) {
+                    updated.markCompleted(database, answerValues(elementValues.value))
+                    clearReminderNotification(context, database, pendingQuestionnaireId)
+                }
+                _pendingQuestionnaire.value = updated
+                updated
             }
 
             // schedule to upload answers
@@ -435,7 +453,7 @@ class QuestionnaireViewModel @Inject constructor(
             if (rules != null) {
                 val actions = QuestionnaireRuleEvaluator(rules).evaluate(elementValues.value)
                 WHALELog.i("Questionnaire", "Evaluated rules, got actions: $actions")
-                QuestionnaireRuleEvaluator.handleActions(context, actions.flatMap { it.value }, pendingQuestionnaire)
+                QuestionnaireRuleEvaluator.handleActions(context, actions.flatMap { it.value }, completedPendingQuestionnaire)
             }
 
             close(context as? Activity, CloseReason.Completed)
@@ -503,12 +521,21 @@ fun QuestionnaireView(
                         viewModel.saveFromHost(items, context)
                     },
                     onStepChanged = { page, values ->
-                        viewModel.stepChanged(page, values, context)
+                        viewModel.saveProgress(page, values)
                     },
                     initialValues = initialValues.value,
+                    initialStep = restoredStep(questionnaire.value, pendingQuestionnaire.value?.openedPage),
                     pendingQuestionnaire = pendingQuestionnaire.value
                 )
             }
         }
     }
+}
+
+internal fun restoredStep(questionnaire: FullQuestionnaire, openedPage: Int?): Int {
+    val steps = questionnaire.elements.map { it.step }
+    if (steps.isEmpty()) return 1
+    val minStep = steps.min()
+    val maxStep = steps.max()
+    return if (openedPage != null && openedPage in minStep..maxStep) openedPage else minStep
 }

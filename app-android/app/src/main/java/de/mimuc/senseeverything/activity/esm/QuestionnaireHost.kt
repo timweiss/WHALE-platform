@@ -25,6 +25,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -35,6 +37,9 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.mimuc.senseeverything.R
+import de.mimuc.senseeverything.activity.esm.screenshot.FloatingScreenshotController
+import de.mimuc.senseeverything.activity.esm.screenshot.FloatingScreenshotOverlay
+import de.mimuc.senseeverything.activity.esm.screenshot.LocalFloatingScreenshotController
 import de.mimuc.senseeverything.activity.esm.screenshot.ScreenshotRatingElementComponent
 import de.mimuc.senseeverything.activity.esm.socialnetwork.SocialNetworkEntryElementComponent
 import de.mimuc.senseeverything.activity.esm.socialnetwork.SocialNetworkRatingElementComponent
@@ -86,8 +91,9 @@ class QuestionnaireHostViewModel @AssistedInject constructor(
     @Assisted val onSave: (Map<Int, ElementValue>) -> Unit,
     @Assisted val onStepChanged: (Int, Map<Int, ElementValue>) -> Unit,
     @Assisted val initialValues: Map<Int, ElementValue> = emptyMap(),
+    @Assisted val initialStep: Int = 1,
 ) : AndroidViewModel(application) {
-    private val _activeStep = MutableStateFlow(1)
+    private val _activeStep = MutableStateFlow(initialStep)
     val activeStep: StateFlow<Int> get() = _activeStep
 
     private val _elementValues = MutableStateFlow<Map<Int, ElementValue>>(emptyMap())
@@ -99,7 +105,8 @@ class QuestionnaireHostViewModel @AssistedInject constructor(
             questionnaire: FullQuestionnaire,
             onSave: (Map<Int, ElementValue>) -> Unit,
             onStepChanged: (Int, Map<Int, ElementValue>) -> Unit,
-            initialValues: Map<Int, ElementValue> = emptyMap()
+            initialValues: Map<Int, ElementValue> = emptyMap(),
+            initialStep: Int = 1
         ): QuestionnaireHostViewModel
     }
 
@@ -107,10 +114,14 @@ class QuestionnaireHostViewModel @AssistedInject constructor(
         initializeValues()
     }
 
-    fun setElementValue(elementId: Int, value: ElementValue) {
+    fun setElementValue(elementId: Int, value: ElementValue, persist: Boolean = false) {
         value.continueAnswerTime(_elementValues.value[elementId])
-        _elementValues.value = _elementValues.value.toMutableMap().apply {
+        val updated = _elementValues.value.toMutableMap().apply {
             put(elementId, value)
+        }
+        _elementValues.value = updated
+        if (persist) {
+            onStepChanged(_activeStep.value, updated)
         }
     }
 
@@ -188,13 +199,14 @@ fun QuestionnaireHost(
     onSave: (Map<Int, ElementValue>) -> Unit,
     onStepChanged: (Int, Map<Int, ElementValue>) -> Unit = { _, _ -> },
     initialValues: Map<Int, ElementValue> = emptyMap(),
+    initialStep: Int = 1,
     embedded: Boolean = false,
     hostKey: String = "default_host",
     pendingQuestionnaire: PendingQuestionnaire? = null
 ) {
     val viewModel =
         hiltViewModel<QuestionnaireHostViewModel, QuestionnaireHostViewModel.Factory>(key = hostKey) { factory ->
-            factory.create(questionnaire, onSave, onStepChanged, initialValues)
+            factory.create(questionnaire, onSave, onStepChanged, initialValues, initialStep)
         }
 
     CompositionLocalProvider(LocalPendingQuestionnaire provides pendingQuestionnaire) {
@@ -243,7 +255,11 @@ private fun QuestionnaireHostContent(
                         textReplacements,
                         onValueChange = { id, value ->
                             viewModel.setElementValue(id, value)
-                        })
+                        },
+                        onPersistValue = { id, value ->
+                            viewModel.setElementValue(id, value, persist = true)
+                        }
+                    )
                 }
 
                 // Navigation is displayed after content
@@ -276,70 +292,85 @@ private fun QuestionnaireHostContent(
             val listState = rememberLazyListState()
             val coroutineScope = rememberCoroutineScope()
             val context = LocalContext.current
+            val floatingScreenshotController = remember { FloatingScreenshotController() }
 
-            Box(modifier = Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(bottom = 56.dp)
-                ) {
-                    items(items = currentElements, key = { item -> item.id }) { element ->
-                        ElementSeparator(element, currentElements)
-
-                        val elementValue = answerValues.value[element.id]
-                        QuestionnaireElement(
-                            element,
-                            elementValue,
-                            textReplacements,
-                            onValueChange = { id, value ->
-                                viewModel.setElementValue(id, value)
-                            })
-                    }
-                }
-
-                // Navigation buttons positioned at bottom of screen
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                ) {
-                    TextButton(
-                        onClick = {
-                            viewModel.previousStep()
-                            coroutineScope.launch {
-                                listState.animateScrollToItem(0)
+            CompositionLocalProvider(LocalFloatingScreenshotController provides floatingScreenshotController) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = 56.dp)
+                            .onGloballyPositioned { coords ->
+                                floatingScreenshotController.viewportTop = coords.positionInRoot().y
                             }
-                        },
-                        enabled = currentStep > 1
                     ) {
-                        Text(stringResource(R.string.questionnaire_previous))
+                        items(items = currentElements, key = { item -> item.id }) { element ->
+                            ElementSeparator(element, currentElements)
+
+                            val elementValue = answerValues.value[element.id]
+                            QuestionnaireElement(
+                                element,
+                                elementValue,
+                                textReplacements,
+                                onValueChange = { id, value ->
+                                    viewModel.setElementValue(id, value)
+                                },
+                                onPersistValue = { id, value ->
+                                    viewModel.setElementValue(id, value, persist = true)
+                                }
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    if (currentStep < maxStep) {
-                        TextButton(onClick = {
-                            if (viewModel.stepElementsAnswered()) {
-                                viewModel.nextStep()
+
+                    // Navigation buttons positioned at bottom of screen
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                viewModel.previousStep()
                                 coroutineScope.launch {
                                     listState.animateScrollToItem(0)
                                 }
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    context.getString(R.string.questionnaire_answer_all_questions),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }) {
-                            Text(stringResource(R.string.questionnaire_next))
+                            },
+                            enabled = currentStep > 1
+                        ) {
+                            Text(stringResource(R.string.questionnaire_previous))
                         }
-                    } else {
-                        TextButton(onClick = {
-                            viewModel.proceedWhenAnswered(viewModel::save, context)
-                        }) {
-                            Text(stringResource(R.string.questionnaire_save))
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (currentStep < maxStep) {
+                            TextButton(onClick = {
+                                if (viewModel.stepElementsAnswered()) {
+                                    viewModel.nextStep()
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(0)
+                                    }
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.questionnaire_answer_all_questions),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }) {
+                                Text(stringResource(R.string.questionnaire_next))
+                            }
+                        } else {
+                            TextButton(onClick = {
+                                viewModel.proceedWhenAnswered(viewModel::save, context)
+                            }) {
+                                Text(stringResource(R.string.questionnaire_save))
+                            }
                         }
                     }
+
+                    FloatingScreenshotOverlay(
+                        controller = floatingScreenshotController,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
@@ -351,7 +382,8 @@ fun QuestionnaireElement(
     element: QuestionnaireElement,
     elementValue: ElementValue?,
     textReplacements: Map<String, String>,
-    onValueChange: (Int, ElementValue) -> Unit
+    onValueChange: (Int, ElementValue) -> Unit,
+    onPersistValue: (Int, ElementValue) -> Unit = onValueChange
 ) {
     when (element.type) {
         QuestionnaireElementType.TEXT_VIEW -> {
@@ -444,6 +476,12 @@ fun QuestionnaireElement(
                         element.id,
                         SocialNetworkRatingValue(element.id, element.name, newValue)
                     )
+                },
+                onProgressSaved = { newValue ->
+                    onPersistValue(
+                        element.id,
+                        SocialNetworkRatingValue(element.id, element.name, newValue)
+                    )
                 }
             )
         }
@@ -454,6 +492,12 @@ fun QuestionnaireElement(
                 value = (elementValue as ScreenshotRatingValue).values,
                 onValueChange = { newValue ->
                     onValueChange(
+                        element.id,
+                        ScreenshotRatingValue(element.id, element.name, newValue)
+                    )
+                },
+                onProgressSaved = { newValue ->
+                    onPersistValue(
                         element.id,
                         ScreenshotRatingValue(element.id, element.name, newValue)
                     )

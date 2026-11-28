@@ -125,6 +125,8 @@
     <string name="screenshot_rating_rated">Rated</string>
     <string name="screenshot_rating_previous">Previous screenshot</string>
     <string name="screenshot_rating_next">Next screenshot</string>
+    <string name="screenshot_rating_expand_preview">Enlarge screenshot</string>
+    <string name="screenshot_rating_close_preview">Close screenshot preview</string>
     <string name="screenshot_rating_done_instruction">Thank you! Please continue with the next step.</string>
     <plurals name="screenshot_rating_left">
         <item quantity="one">%d left</item>
