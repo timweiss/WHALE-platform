@@ -71,6 +71,22 @@ class RunSummary {
     var prefixCacheError: String? = null
 }
 
+/** Progress emitted after each segment call (engine or deduplicated), for live logcat monitoring. */
+data class CallProgress(
+    val rowId: Int,
+    val snapshotId: String,
+    val appPackage: String,
+    val segmentIndex: Int,
+    val segmentCount: Int,
+    val deduplicated: Boolean,
+    val prefixCached: Boolean,
+    val wallMs: Long,
+    val prefillTokens: Int?,
+    val decodeTokens: Int?,
+    val itemCount: Int,
+    val error: String?
+)
+
 /** Progress emitted after each handled row (for live logcat monitoring). */
 data class RowProgress(
     val rowId: Int,
@@ -117,6 +133,7 @@ class ExtractionRunner(
     private val runId: String,
     private val now: () -> Long = System::currentTimeMillis,
     private val onEngineOpened: (backend: String, initMs: Long, gpuError: String?) -> Unit = { _, _, _ -> },
+    private val onCallFinished: (CallProgress) -> Unit = {},
     private val onRowHandled: (RowProgress) -> Unit = {}
 ) {
     companion object {
@@ -260,7 +277,7 @@ class ExtractionRunner(
         val readings = mutableListOf<LogData>()
         for (snapshot in sampled) {
             if (!shouldContinue()) return false
-            val reading = extract(snapshot, engine, summary, segmentCache, shouldContinue) ?: return false
+            val reading = extract(row.id, snapshot, engine, summary, segmentCache, shouldContinue) ?: return false
             readings += reading
             summary.snapshotsExtracted++
         }
@@ -284,6 +301,7 @@ class ExtractionRunner(
     }
 
     private fun extract(
+        rowId: Int,
         snapshot: BatchSnapshot,
         engine: ExtractionEngine,
         summary: RunSummary,
@@ -294,6 +312,7 @@ class ExtractionRunner(
         val plan = planCalls(toTree(rawNodesFromJson(snapshot.nodes)), snapshot.appPackage, hints[snapshot.appPackage])
         val items = mutableListOf<JsonObject>()
         val calls = mutableListOf<ExtractionCallRecord>()
+        val segmentCount = plan.calls.size
         for (call in plan.calls) {
             if (!shouldContinue()) return null
             val cached = if (call.dedupeKey.isNotEmpty()) segmentCache[call.dedupeKey] else null
@@ -315,6 +334,22 @@ class ExtractionRunner(
                     deduplicatedFromSnapshotId = cached.sourceSnapshotId,
                     deduplicatedFromSegment = cached.sourceSegmentIndex,
                     prefixCached = null
+                )
+                onCallFinished(
+                    CallProgress(
+                        rowId = rowId,
+                        snapshotId = snapshot.snapshotId,
+                        appPackage = snapshot.appPackage,
+                        segmentIndex = call.segmentIndex,
+                        segmentCount = segmentCount,
+                        deduplicated = true,
+                        prefixCached = false,
+                        wallMs = 0,
+                        prefillTokens = null,
+                        decodeTokens = null,
+                        itemCount = cached.parsedItems.size,
+                        error = null
+                    )
                 )
                 continue
             }
@@ -346,6 +381,22 @@ class ExtractionRunner(
                 decodeTokensPerSecond = result.decodeTokensPerSecond,
                 timeToFirstTokenSeconds = result.timeToFirstTokenSeconds,
                 prefixCached = result.prefixCached
+            )
+            onCallFinished(
+                CallProgress(
+                    rowId = rowId,
+                    snapshotId = snapshot.snapshotId,
+                    appPackage = snapshot.appPackage,
+                    segmentIndex = call.segmentIndex,
+                    segmentCount = segmentCount,
+                    deduplicated = false,
+                    prefixCached = result.prefixCached,
+                    wallMs = result.wallMs,
+                    prefillTokens = result.prefillTokens,
+                    decodeTokens = result.decodeTokens,
+                    itemCount = parsed.size,
+                    error = error
+                )
             )
         }
         val kept = postprocess(items)

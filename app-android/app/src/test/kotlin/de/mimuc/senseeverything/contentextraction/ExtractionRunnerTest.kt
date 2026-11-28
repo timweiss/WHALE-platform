@@ -257,10 +257,11 @@ class ExtractionRunnerTest {
         val store = FakeStore(listOf(row(1, "feed-1" to feedApp), row(2, "feed-2" to feedApp)))
         val engine = FakeEngine { ok().let { EngineCall(it.rawOutput, null, 5, 100, 40, prefixCached = true) } }
         val progress = mutableListOf<RowProgress>()
+        val callProgress = mutableListOf<CallProgress>()
 
         val summary = ExtractionRunner(
             config, store, state, { EngineOpening.Opened(engine, 1, null) }, runId = "run-1",
-            now = { 42 }, onRowHandled = { progress += it }
+            now = { 42 }, onCallFinished = { callProgress += it }, onRowHandled = { progress += it }
         ).run { true }
 
         assertEquals(OUTCOME_DONE, summary.outcome)
@@ -290,6 +291,12 @@ class ExtractionRunnerTest {
         assertEquals(0, progress[1].remainingRows)
         assertEquals(0, progress[1].calls)
         assertEquals(3, progress[1].callsDeduplicated)
+
+        assertEquals(6, callProgress.size)
+        assertEquals(listOf(false, false, false, true, true, true), callProgress.map { it.deduplicated })
+        assertEquals(listOf(1, 1, 1, 2, 2, 2), callProgress.map { it.rowId })
+        assertEquals(listOf(0, 1, 2, 0, 1, 2), callProgress.map { it.segmentIndex })
+        assertTrue(callProgress.all { it.segmentCount == 3 && it.itemCount == 2 && it.error == null })
     }
 
     @Test

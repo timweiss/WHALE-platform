@@ -110,14 +110,15 @@ and CPU time and peak memory of a run cover only the extraction.
   clip flags) are extracted once and reused losslessly across snapshots/rows (`callsDeduplicated`,
   `deduplicatedFromSnapshotId`/`deduplicatedFromSegment`; failed calls are never cached). The
   readings and the row's flag are written in one transaction; a run stopped in the middle of a row
-  leaves the row for the next run. Each handled row logs a progress line (`WHALELog.i`).
+  leaves the row for the next run. Each segment call and each handled row logs a progress line
+  (`WHALELog.i`).
 - **Generation:** LiteRT-LM, GPU first and CPU if the GPU engine can't be created; greedy
   (temperature 0), thinking off, output constrained to the JSON schema, 8192 tokens of context,
-  at most 4096 output tokens. The static per-app prompt prefix (rules + format + hint block) is
-  prefilled once into a cached `Conversation` (`systemInstruction` + `prefillPrefaceOnInit = true`,
-  at most one cached app at a time to bound KV-cache RAM) and cloned per segment call
-  (`Conversation.clone()`). If prefix prefill or cloning fails on a backend/device, the engine
-  records `prefixCacheError` and falls back to fresh single-message conversations.
+  at most 2048 output tokens. A fresh single-message conversation is used per call by default.
+  Shared prefix caching via `Conversation.clone()` (`systemInstruction` + `prefillPrefaceOnInit`)
+  is implemented behind an opt-in flag (`enablePrefixCache = false` by default) because LiteRT-LM
+  0.20.0 sibling clones share state (upstream Issue #2991), causing runaway decodes from clone #2
+  onward on Mali-G68 OpenCL.
 - **Engine can't start** (on GPU and CPU): the run records why and flags every waiting row, so they
   upload without results. The next run tries again.
 - **Crashes:** before starting the engine and before each row the run writes

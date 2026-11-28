@@ -58,21 +58,28 @@ sealed interface EngineOpening {
 /**
  * LiteRT-LM with the harness's generation settings: greedy (temperature 0), no thinking (the harness
  * ran Ollama with think: false), JSON-schema constrained output, 8192 tokens of context and at most
- * 4096 output tokens. A fresh conversation per call, as every harness call is a single user message.
+ * 2048 output tokens. A fresh conversation per call by default, as every harness call is a single
+ * user message.
+ *
+ * Shared prefix caching via [Conversation.clone] is kept behind [enablePrefixCache] (off by default):
+ * in LiteRT-LM 0.20.0, sibling clones from the same prefilled source are not fully independent
+ * (upstream Issue #2991), which triggered 4096-token runaway decodes from clone #2 onward on
+ * Mali-G68 OpenCL, and `clone()` itself took 5–12 s per call.
  */
 @OptIn(ExperimentalApi::class)
 class LiteRtExtractionEngine private constructor(
     private val engine: Engine,
-    override val backend: String
+    override val backend: String,
+    private val enablePrefixCache: Boolean
 ) : ExtractionEngine {
 
     companion object {
         const val RUNTIME = "litert-lm 0.20.0"
         const val MAX_NUM_TOKENS = 8192
-        const val MAX_OUTPUT_TOKENS = 4096
+        const val MAX_OUTPUT_TOKENS = 2048
 
         /** GPU first, CPU if the GPU engine can't be created; null cacheDir keeps LiteRT-LM's default. */
-        fun open(modelFile: File, cacheDir: File?): EngineOpening {
+        fun open(modelFile: File, cacheDir: File?, enablePrefixCache: Boolean = false): EngineOpening {
             // read when an engine is created
             ExperimentalFlags.enableBenchmark = true
             val errors = mutableListOf<String>()
@@ -90,7 +97,7 @@ class LiteRtExtractionEngine private constructor(
                     )
                     engine.initialize()
                     return EngineOpening.Opened(
-                        LiteRtExtractionEngine(engine, name),
+                        LiteRtExtractionEngine(engine, name, enablePrefixCache),
                         initMs = (System.nanoTime() - start) / 1_000_000,
                         gpuError = errors.firstOrNull()
                     )
@@ -116,7 +123,7 @@ class LiteRtExtractionEngine private constructor(
     // At most one prefilled prefix conversation is held at a time to bound KV-cache RAM.
     private var cachedPrefixKey: String? = null
     private var cachedPrefix: Conversation? = null
-    private var prefixCacheDisabled = false
+    private var prefixCacheDisabled = !enablePrefixCache
 
     @Volatile
     override var prefixCacheError: String? = null
@@ -126,7 +133,7 @@ class LiteRtExtractionEngine private constructor(
         val start = System.nanoTime()
         fun elapsed() = (System.nanoTime() - start) / 1_000_000
         if (cancelled) return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed())
-        if (prefix.isEmpty() || prefixCacheDisabled) {
+        if (!enablePrefixCache || prefix.isEmpty() || prefixCacheDisabled) {
             return generate(if (prefix.isEmpty()) userMessage else "$prefix\n$userMessage")
         }
 

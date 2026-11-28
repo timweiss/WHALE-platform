@@ -148,6 +148,20 @@ class ContentExtractionWorker @AssistedInject constructor(
                 val fallbackNote = if (gpuError != null) " (gpu failed: $gpuError)" else ""
                 WHALELog.i(TAG, "Run $runId: engine ready on $backend in $initMs ms$fallbackNote")
             },
+            onCallFinished = { c ->
+                val tag = "Run $runId: row ${c.rowId} ${c.snapshotId.take(8)} seg ${c.segmentIndex + 1}/${c.segmentCount} (${c.appPackage})"
+                if (c.deduplicated) {
+                    WHALELog.i(TAG, "$tag: DEDUPED (${c.itemCount} items)")
+                } else {
+                    val errNote = c.error?.let { ", err=$it" } ?: ""
+                    val cacheNote = if (c.prefixCached) ", prefixCached" else ""
+                    WHALELog.i(
+                        TAG,
+                        "$tag: ${c.wallMs} ms, in=${c.prefillTokens ?: "?"} out=${c.decodeTokens ?: "?"} tok, " +
+                                "${c.itemCount} items$cacheNote$errNote"
+                    )
+                }
+            },
             onRowHandled = { p ->
                 WHALELog.i(
                     TAG,
