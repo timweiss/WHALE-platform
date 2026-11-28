@@ -303,9 +303,15 @@ class HttpChatBackend(
             if (caFile != null) {
                 require(caFile.isFile) { "CA file not found: ${caFile.path}" }
                 val cf = CertificateFactory.getInstance("X.509")
-                val certs = caFile.inputStream().use { cf.generateCertificates(it) }
+                val customCerts = caFile.inputStream().use { cf.generateCertificates(it) }
+                // Merge JVM default truststore + custom PEM CA so redirects to public CAs also verify
+                val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }
+                val defaultTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
                 val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-                certs.forEachIndexed { i, cert -> ks.setCertificateEntry("ca-$i", cert) }
+                defaultTm.acceptedIssuers.forEachIndexed { i, cert -> ks.setCertificateEntry("sys-$i", cert) }
+                customCerts.forEachIndexed { i, cert -> ks.setCertificateEntry("ca-$i", cert) }
                 val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
                 val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
                 val sslContext = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
