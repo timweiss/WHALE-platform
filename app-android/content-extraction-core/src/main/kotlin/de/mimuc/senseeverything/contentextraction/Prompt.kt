@@ -29,6 +29,24 @@ import java.security.MessageDigest
 
 const val RULES_VERSION = "v1"
 
+/**
+ * Removes UTF-16 surrogates (supplementary Unicode code points > U+FFFF, mostly emojis such as
+ * 🫶, 🔥, 😂) before passing a prompt to LiteRT-LM 0.20.0's JNI layer.
+ *
+ * LiteRT-LM 0.20.0's native `nativeSendMessageAsync` reads the serialized message via JNI
+ * `GetStringUTFChars()` (Modified UTF-8 / CESU-8) and hands it directly to `nlohmann::json::parse`
+ * without exception handling, causing an immediate native `SIGABRT` on any supplementary code point.
+ * All BMP characters (ASCII, German umlauts, punctuation, „“ … ·) pass through unchanged.
+ */
+fun sanitizeForLiteRtJni(text: String): String {
+    if (text.none { it.isSurrogate() }) return text
+    val out = StringBuilder(text.length)
+    for (ch in text) {
+        if (!ch.isSurrogate()) out.append(ch)
+    }
+    return out.toString()
+}
+
 enum class PromptStyle(val id: String) {
     V1("v1"),
     V2_SPARSE("v2-sparse"),
@@ -40,14 +58,23 @@ data class ExtractionProfile(
     val sparseOutput: Boolean = style != PromptStyle.V1,
     val includeChrome: Boolean = true,
     val compactHints: Boolean = style == PromptStyle.V2_COMPACT,
-    val includeHintExample: Boolean = true
+    val includeHintExample: Boolean = true,
+    val wholeScreen: Boolean = false,
+    val dropAdditionalMetadata: Boolean = false
 ) {
     val responseSchemaJson: String
-        get() = if (sparseOutput) SPARSE_RESPONSE_SCHEMA_JSON else STRICT_RESPONSE_SCHEMA_JSON
+        get() = when {
+            sparseOutput -> SPARSE_RESPONSE_SCHEMA_JSON
+            dropAdditionalMetadata -> STRICT_NOMETA_RESPONSE_SCHEMA_JSON
+            else -> STRICT_RESPONSE_SCHEMA_JSON
+        }
 
     val label: String
         get() = buildList {
             add(style.id)
+            if (!sparseOutput && style != PromptStyle.V1) add("full")
+            if (wholeScreen) add("whole")
+            if (dropAdditionalMetadata) add("nometa")
             if (!includeChrome) add("nochrome")
             if (compactHints && style != PromptStyle.V2_COMPACT) add("compacthints")
             if (!includeHintExample) add("noex")
@@ -80,8 +107,14 @@ fun rulesV2Sparse(app: String): String =
     )
 
 /** Compact v2 rules (~55% fewer tokens than v1) keeping all semantic rules intact. */
-fun rulesV2Compact(app: String): String = """Extract social media content items from one Android screen of $app as JSON {"items": [...]} (top to bottom; [] if none).
-Omit any field that is null, false, or empty.
+fun rulesV2Compact(app: String, sparseOutput: Boolean = true): String {
+    val nullRule = if (sparseOutput) {
+        "Omit any field that is null, false, or empty."
+    } else {
+        "Use null for anything not shown."
+    }
+    return """Extract social media content items from one Android screen of $app as JSON {"items": [...]} (top to bottom; [] if none).
+$nullRule
 Rules:
 - One post (header, media, buttons, caption, date) = one item. Ignore nav bars, tabs, toolbars, search, and own story button.
 - username: handle (no spaces, lowercase, may have . or _). display_name: name with spaces/capitals.
@@ -92,6 +125,7 @@ Rules:
 - content_type: post|video|reel|story|story_tray_profile|profile|suggested_profile|comment|chat_message|other.
 - Extra facts (repost_count, location, audio, hashtags) go into additional_metadata.
 """
+}
 
 const val FORMAT_LINES = """Input format:
 - Each numbered line is one element on screen. Plain text is visible text. "desc:" is an accessibility description of the element. "media:" is the description of a large image or video.
@@ -118,6 +152,9 @@ const val RESPONSE_SCHEMA_JSON = """{"type": "object", "properties": {"items": {
  */
 const val STRICT_RESPONSE_SCHEMA_JSON = """{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content_type": {"type": "string", "enum": ["post", "video", "reel", "story", "story_tray_profile", "profile", "suggested_profile", "comment", "chat_message", "other"]}, "username": {"type": ["string", "null"]}, "display_name": {"type": ["string", "null"]}, "caption": {"type": ["string", "null"]}, "caption_truncated": {"type": "boolean"}, "is_advertisement": {"type": "boolean"}, "like_count": {"type": ["integer", "null"]}, "comment_count": {"type": ["integer", "null"]}, "share_count": {"type": ["integer", "null"]}, "bookmark_count": {"type": ["integer", "null"]}, "post_date": {"type": ["string", "null"]}, "incomplete": {"type": "boolean"}, "additional_metadata": {"type": "object"}}, "required": ["content_type", "username", "display_name", "caption", "caption_truncated", "is_advertisement", "like_count", "comment_count", "share_count", "bookmark_count", "post_date", "incomplete", "additional_metadata"], "additionalProperties": false}}}, "required": ["items"], "additionalProperties": false}"""
 
+/** Same as [STRICT_RESPONSE_SCHEMA_JSON] without the open `additional_metadata` object (12 required fields). */
+const val STRICT_NOMETA_RESPONSE_SCHEMA_JSON = """{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content_type": {"type": "string", "enum": ["post", "video", "reel", "story", "story_tray_profile", "profile", "suggested_profile", "comment", "chat_message", "other"]}, "username": {"type": ["string", "null"]}, "display_name": {"type": ["string", "null"]}, "caption": {"type": ["string", "null"]}, "caption_truncated": {"type": "boolean"}, "is_advertisement": {"type": "boolean"}, "like_count": {"type": ["integer", "null"]}, "comment_count": {"type": ["integer", "null"]}, "share_count": {"type": ["integer", "null"]}, "bookmark_count": {"type": ["integer", "null"]}, "post_date": {"type": ["string", "null"]}, "incomplete": {"type": "boolean"}}, "required": ["content_type", "username", "display_name", "caption", "caption_truncated", "is_advertisement", "like_count", "comment_count", "share_count", "bookmark_count", "post_date", "incomplete"], "additionalProperties": false}}}, "required": ["items"], "additionalProperties": false}"""
+
 /**
  * Sparse v2 schema: only `content_type` is required on each item; all other fields are optional
  * and non-null when present. Cuts typical 1-item decode from ~126 tokens to ~40–55 tokens;
@@ -129,12 +166,18 @@ const val SPARSE_RESPONSE_SCHEMA_JSON = """{"type": "object", "properties": {"it
 fun buildPromptPrefix(
     app: String,
     hintText: String?,
-    style: PromptStyle = PromptStyle.V1
+    style: PromptStyle = PromptStyle.V1,
+    sparseOutput: Boolean = style != PromptStyle.V1,
+    wholeScreen: Boolean = false
 ): String {
     val parts = when (style) {
-        PromptStyle.V1 -> mutableListOf(rulesV1(app), FORMAT_LINES, FORMAT_SEGMENT_V1)
+        PromptStyle.V1 -> if (wholeScreen) {
+            mutableListOf(rulesV1(app), FORMAT_LINES)
+        } else {
+            mutableListOf(rulesV1(app), FORMAT_LINES, FORMAT_SEGMENT_V1)
+        }
         PromptStyle.V2_SPARSE -> mutableListOf(rulesV2Sparse(app), FORMAT_LINES, FORMAT_SEGMENT_V1)
-        PromptStyle.V2_COMPACT -> mutableListOf(rulesV2Compact(app), FORMAT_V2_COMPACT)
+        PromptStyle.V2_COMPACT -> mutableListOf(rulesV2Compact(app, sparseOutput = sparseOutput), FORMAT_V2_COMPACT)
     }
     if (!hintText.isNullOrEmpty()) parts.add(hintText)
     return parts.joinToString("\n")
@@ -274,14 +317,27 @@ fun planCalls(
     profile: ExtractionProfile = ExtractionProfile()
 ): ScreenPlan {
     val screen = buildScreen(root, p)
-    val prefix = buildPromptPrefix(app, hintText, profile.style)
-    val calls = screen.segments.indices.map { i ->
-        val body = serialize(screen, p, setOf(i), includeChrome = profile.includeChrome)
-        val userMessage = "=== Screen ===\n$body"
-        val prompt = "$prefix\n$userMessage"
-        val hash = templateHash(prompt, body)
-        val dedupeKey = "$app|$hash|${segmentDedupeSignature(screen.segments[i], p)}"
-        PlannedCall(i, body, prompt, prefix, userMessage, dedupeKey)
+    val prefix = buildPromptPrefix(app, hintText, profile.style, profile.sparseOutput, profile.wholeScreen)
+    val calls = if (profile.wholeScreen) {
+        if (screen.segments.isEmpty()) {
+            emptyList()
+        } else {
+            val body = serialize(screen, p, segmentIndices = null, includeChrome = profile.includeChrome)
+            val userMessage = "=== Screen ===\n$body"
+            val prompt = "$prefix\n$userMessage"
+            val hash = templateHash(prompt, body)
+            val dedupeKey = "$app|$hash|whole|$body"
+            listOf(PlannedCall(0, body, prompt, prefix, userMessage, dedupeKey))
+        }
+    } else {
+        screen.segments.indices.map { i ->
+            val body = serialize(screen, p, setOf(i), includeChrome = profile.includeChrome)
+            val userMessage = "=== Screen ===\n$body"
+            val prompt = "$prefix\n$userMessage"
+            val hash = templateHash(prompt, body)
+            val dedupeKey = "$app|$hash|${segmentDedupeSignature(screen.segments[i], p)}"
+            PlannedCall(i, body, prompt, prefix, userMessage, dedupeKey)
+        }
     }
     return ScreenPlan(screen, calls)
 }

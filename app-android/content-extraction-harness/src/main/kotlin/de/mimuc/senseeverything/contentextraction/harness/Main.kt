@@ -79,15 +79,53 @@ private fun parseProfile(name: String): ExtractionProfile = when (name.trim().lo
         compactHints = true,
         includeHintExample = false
     )
-    else -> error("Unknown profile '$name'. Use: v1, v2-sparse, v2-compact, v2-compact-noex, v2-compact-nochrome, v2-compact-noex-nochrome, or grid")
+    "v2-compact-full" -> ExtractionProfile(
+        style = PromptStyle.V2_COMPACT,
+        sparseOutput = false,
+        includeChrome = true,
+        compactHints = true,
+        includeHintExample = true
+    )
+    "v2-compact-noex-full" -> ExtractionProfile(
+        style = PromptStyle.V2_COMPACT,
+        sparseOutput = false,
+        includeChrome = true,
+        compactHints = true,
+        includeHintExample = false
+    )
+    "v2-compact-nochrome-full" -> ExtractionProfile(
+        style = PromptStyle.V2_COMPACT,
+        sparseOutput = false,
+        includeChrome = false,
+        compactHints = true,
+        includeHintExample = true
+    )
+    "v1-whole" -> ExtractionProfile(
+        style = PromptStyle.V1,
+        sparseOutput = false,
+        includeChrome = true,
+        compactHints = false,
+        includeHintExample = true,
+        wholeScreen = true
+    )
+    "v1-nometa" -> ExtractionProfile(
+        style = PromptStyle.V1,
+        sparseOutput = false,
+        includeChrome = true,
+        compactHints = false,
+        includeHintExample = true,
+        dropAdditionalMetadata = true
+    )
+    else -> error("Unknown profile '$name'.")
 }
 
 private val GRID_PROFILES = listOf(
     "v1",
-    "v2-sparse",
-    "v2-compact",
-    "v2-compact-noex",
-    "v2-compact-nochrome"
+    "v2-compact-full",
+    "v2-compact-noex-full",
+    "v2-compact-nochrome-full",
+    "v1-whole",
+    "v1-nometa"
 )
 
 private fun extractExampleInputFromTxt(txt: String): String? {

@@ -214,7 +214,7 @@ class LiteRtExtractionEngine private constructor(
                 var callbackError: Throwable? = null
                 var runawayReason: String? = null
                 conv.sendMessageAsync(
-                    messageText,
+                    sanitizeForLiteRtJni(messageText),
                     object : MessageCallback {
                         override fun onMessage(message: Message) {
                             val chunk = message.contents.contents

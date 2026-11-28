@@ -102,4 +102,10 @@ class ContentExtractionCoreTest {
         assertNull(rep.feedReason("{\"items\": [{\"username\": \"anna\"}]}"))
         assertNotNull(rep.feedReason("\", ".repeat(10)))
     }
+
+    @Test
+    fun sanitizeForLiteRtJniStripsSupplementaryEmojisAndKeepsBmpText() {
+        assertEquals("Bergcafé „Hallo“ … ❄️", sanitizeForLiteRtJni("Bergcafé „Hallo“ … ❄️"))
+        assertEquals("Wochenende ", sanitizeForLiteRtJni("Wochenende 🫶🏻🫵🏻"))
+    }
 }

@@ -13,6 +13,7 @@ import com.google.ai.edge.litertlm.ResponseFormat
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import de.mimuc.senseeverything.contentextraction.RunawayLoopDetector
+import de.mimuc.senseeverything.contentextraction.sanitizeForLiteRtJni
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -405,7 +406,7 @@ class LiteRtJvmBackend(
                 var callbackErr: Throwable? = null
                 var loopReason: String? = null
                 c.sendMessageAsync(
-                    prompt,
+                    sanitizeForLiteRtJni(prompt),
                     object : MessageCallback {
                         override fun onMessage(message: Message) {
                             val chunk = message.contents.contents
