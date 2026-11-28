@@ -153,12 +153,13 @@ class ContentExtractionWorker @AssistedInject constructor(
                 if (c.deduplicated) {
                     WHALELog.i(TAG, "$tag: DEDUPED (${c.itemCount} items)")
                 } else {
-                    val errNote = c.error?.let { ", err=$it" } ?: ""
+                    val errNote = c.error?.let { ", err=${it.lineSequence().firstOrNull() ?: it}" } ?: ""
+                    val rawNote = c.rawOutputPreview?.let { ", raw=\"$it\"" } ?: ""
                     val cacheNote = if (c.prefixCached) ", prefixCached" else ""
                     WHALELog.i(
                         TAG,
                         "$tag: ${c.wallMs} ms, in=${c.prefillTokens ?: "?"} out=${c.decodeTokens ?: "?"} tok, " +
-                                "${c.itemCount} items$cacheNote$errNote"
+                                "${c.itemCount} items$cacheNote$errNote$rawNote"
                     )
                 }
             },

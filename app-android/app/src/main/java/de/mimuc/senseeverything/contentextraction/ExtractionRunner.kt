@@ -84,7 +84,8 @@ data class CallProgress(
     val prefillTokens: Int?,
     val decodeTokens: Int?,
     val itemCount: Int,
-    val error: String?
+    val error: String?,
+    val rawOutputPreview: String? = null
 )
 
 /** Progress emitted after each handled row (for live logcat monitoring). */
@@ -395,7 +396,12 @@ class ExtractionRunner(
                     prefillTokens = result.prefillTokens,
                     decodeTokens = result.decodeTokens,
                     itemCount = parsed.size,
-                    error = error
+                    error = error,
+                    rawOutputPreview = if (error != null) {
+                        result.rawOutput?.take(200)?.replace("\n", "\\n")?.replace("\r", "\\r")
+                    } else {
+                        null
+                    }
                 )
             )
         }

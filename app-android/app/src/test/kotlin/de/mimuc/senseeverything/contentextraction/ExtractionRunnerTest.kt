@@ -315,4 +315,25 @@ class ExtractionRunnerTest {
         assertEquals(1, summary.callErrors)
         assertEquals(3, readingsOf(store, 2).single().items.size)
     }
+
+    @Test
+    fun runawayLoopDetectorTriggersOnlyOnExcessiveConsecutiveWhitespace() {
+        val detector = RunawayLoopDetector(maxConsecutiveWhitespace = 20)
+        assertFalse(detector.feed("{\n    \"items\": [\n        {\"username\": \"a\"}\n    ]\n}"))
+        assertFalse(detector.feed("\n    ".repeat(3))) // 15 whitespace chars
+        assertFalse(detector.feed("x")) // resets counter
+        assertFalse(detector.feed("\n    ".repeat(3))) // 15 again
+        assertTrue(detector.feed("\n    ")) // reaches 20
+    }
+
+    @Test
+    fun strictResponseSchemaDisallowsAdditionalPropertiesOnRootAndItem() {
+        val root = JSONObject(LiteRtExtractionEngine.STRICT_RESPONSE_SCHEMA_JSON)
+        assertFalse(root.getBoolean("additionalProperties"))
+        val item = root.getJSONObject("properties").getJSONObject("items").getJSONObject("items")
+        assertFalse(item.getBoolean("additionalProperties"))
+        val metadata = item.getJSONObject("properties").getJSONObject("additional_metadata")
+        assertEquals("object", metadata.getString("type"))
+        assertFalse(metadata.has("additionalProperties"))
+    }
 }

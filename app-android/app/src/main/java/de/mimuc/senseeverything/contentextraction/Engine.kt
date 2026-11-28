@@ -9,10 +9,13 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ResponseFormat
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
+import java.util.concurrent.CountDownLatch
 
 /** One model call; [rawOutput] null when it failed. Token counts and speeds come from LiteRT-LM. */
 class EngineCall(
@@ -77,6 +80,15 @@ class LiteRtExtractionEngine private constructor(
         const val RUNTIME = "litert-lm 0.20.0"
         const val MAX_NUM_TOKENS = 8192
         const val MAX_OUTPUT_TOKENS = 2048
+
+        /**
+         * Same schema as [RESPONSE_SCHEMA_JSON] plus `"additionalProperties": false` on the root
+         * and item objects (leaving `additional_metadata` open). Without it, LiteRT-LM's LLGuidance
+         * grammar allows a comma after `"items": [...]`, after which `}` is forbidden and greedy
+         * decoding can lock into an infinite `\n    ` whitespace loop until [MAX_OUTPUT_TOKENS].
+         */
+        internal const val STRICT_RESPONSE_SCHEMA_JSON =
+            """{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"content_type": {"type": "string", "enum": ["post", "video", "reel", "story", "story_tray_profile", "profile", "suggested_profile", "comment", "chat_message", "other"]}, "username": {"type": ["string", "null"]}, "display_name": {"type": ["string", "null"]}, "caption": {"type": ["string", "null"]}, "caption_truncated": {"type": "boolean"}, "is_advertisement": {"type": "boolean"}, "like_count": {"type": ["integer", "null"]}, "comment_count": {"type": ["integer", "null"]}, "share_count": {"type": ["integer", "null"]}, "bookmark_count": {"type": ["integer", "null"]}, "post_date": {"type": ["string", "null"]}, "incomplete": {"type": "boolean"}, "additional_metadata": {"type": "object"}}, "required": ["content_type", "username", "display_name", "caption", "caption_truncated", "is_advertisement", "like_count", "comment_count", "share_count", "bookmark_count", "post_date", "incomplete", "additional_metadata"], "additionalProperties": false}}}, "required": ["items"], "additionalProperties": false}"""
 
         /** GPU first, CPU if the GPU engine can't be created; null cacheDir keeps LiteRT-LM's default. */
         fun open(modelFile: File, cacheDir: File?, enablePrefixCache: Boolean = false): EngineOpening {
@@ -205,24 +217,90 @@ class LiteRtExtractionEngine private constructor(
                     runCatching { conv.cancelProcess() }
                     return EngineCall(rawOutput = null, error = "cancelled", wallMs = elapsed(), prefixCached = prefixCached)
                 }
-                val message = conv.sendMessage(
+                val buffer = StringBuilder()
+                val loopDetector = RunawayLoopDetector()
+                val done = CountDownLatch(1)
+                var callbackError: Throwable? = null
+                var runawayReason: String? = null
+                conv.sendMessageAsync(
                     messageText,
-                    responseFormat = ResponseFormat.json(RESPONSE_SCHEMA_JSON)
+                    object : MessageCallback {
+                        override fun onMessage(message: Message) {
+                            val chunk = message.contents.contents
+                                .filterIsInstance<Content.Text>()
+                                .joinToString("") { it.text }
+                            val shouldAbort = synchronized(buffer) {
+                                buffer.append(chunk)
+                                if (runawayReason == null && loopDetector.feed(chunk)) {
+                                    runawayReason = "runaway whitespace loop (>${RunawayLoopDetector.DEFAULT_MAX_WHITESPACE} consecutive whitespace chars)"
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (shouldAbort) {
+                                runCatching { conv.cancelProcess() }
+                            }
+                        }
+
+                        override fun onDone() {
+                            done.countDown()
+                        }
+
+                        override fun onError(throwable: Throwable) {
+                            callbackError = throwable
+                            done.countDown()
+                        }
+                    },
+                    responseFormat = ResponseFormat.json(STRICT_RESPONSE_SCHEMA_JSON)
                 )
-                val text = message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
+                done.await()
+                val text = synchronized(buffer) { buffer.toString() }
                 val wallMs = elapsed()
                 val bench = runCatching { conv.getBenchmarkInfo() }.getOrNull()
-                EngineCall(
-                    rawOutput = text,
-                    error = null,
-                    wallMs = wallMs,
-                    prefillTokens = bench?.lastPrefillTokenCount,
-                    decodeTokens = bench?.lastDecodeTokenCount,
-                    prefillTokensPerSecond = bench?.lastPrefillTokensPerSecond,
-                    decodeTokensPerSecond = bench?.lastDecodeTokensPerSecond,
-                    timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond,
-                    prefixCached = prefixCached
-                )
+                val abortReason = synchronized(buffer) { runawayReason }
+                val err = callbackError
+                when {
+                    abortReason != null -> EngineCall(
+                        rawOutput = text.ifEmpty { null },
+                        error = abortReason,
+                        wallMs = wallMs,
+                        prefillTokens = bench?.lastPrefillTokenCount,
+                        decodeTokens = bench?.lastDecodeTokenCount,
+                        prefillTokensPerSecond = bench?.lastPrefillTokensPerSecond,
+                        decodeTokensPerSecond = bench?.lastDecodeTokensPerSecond,
+                        timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond,
+                        prefixCached = prefixCached
+                    )
+                    cancelled -> EngineCall(
+                        rawOutput = null,
+                        error = "cancelled",
+                        wallMs = wallMs,
+                        prefixCached = prefixCached
+                    )
+                    err != null -> EngineCall(
+                        rawOutput = text.ifEmpty { null },
+                        error = "${err.javaClass.simpleName}: ${err.message}",
+                        wallMs = wallMs,
+                        prefillTokens = bench?.lastPrefillTokenCount,
+                        decodeTokens = bench?.lastDecodeTokenCount,
+                        prefillTokensPerSecond = bench?.lastPrefillTokensPerSecond,
+                        decodeTokensPerSecond = bench?.lastDecodeTokensPerSecond,
+                        timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond,
+                        prefixCached = prefixCached
+                    )
+                    else -> EngineCall(
+                        rawOutput = text,
+                        error = null,
+                        wallMs = wallMs,
+                        prefillTokens = bench?.lastPrefillTokenCount,
+                        decodeTokens = bench?.lastDecodeTokenCount,
+                        prefillTokensPerSecond = bench?.lastPrefillTokensPerSecond,
+                        decodeTokensPerSecond = bench?.lastDecodeTokensPerSecond,
+                        timeToFirstTokenSeconds = bench?.timeToFirstTokenInSecond,
+                        prefixCached = prefixCached
+                    )
+                }
             }
         } catch (e: Exception) {
             EngineCall(
@@ -250,5 +328,33 @@ class LiteRtExtractionEngine private constructor(
     override fun close() {
         clearPrefixCache()
         engine.close()
+    }
+}
+
+/**
+ * Detects greedy constrained-decoding whitespace loops (e.g. endless `\n    `) during streaming so
+ * the call can be aborted in seconds instead of burning the entire [LiteRtExtractionEngine.MAX_OUTPUT_TOKENS]
+ * budget.
+ */
+internal class RunawayLoopDetector(
+    private val maxConsecutiveWhitespace: Int = DEFAULT_MAX_WHITESPACE
+) {
+    companion object {
+        const val DEFAULT_MAX_WHITESPACE = 80
+    }
+
+    private var consecutiveWhitespace = 0
+
+    /** Returns true once a runaway whitespace run reaches [maxConsecutiveWhitespace] characters. */
+    fun feed(chunk: String): Boolean {
+        for (ch in chunk) {
+            if (ch.isWhitespace()) {
+                consecutiveWhitespace++
+                if (consecutiveWhitespace >= maxConsecutiveWhitespace) return true
+            } else {
+                consecutiveWhitespace = 0
+            }
+        }
+        return false
     }
 }
