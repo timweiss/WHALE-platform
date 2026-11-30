@@ -10,10 +10,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import java.io.File
+import java.time.Instant
 import java.time.LocalTime
+import java.time.ZoneId
 
 /** A held-back UI tree row. */
-class StoredRow(val id: Int, val data: String)
+class StoredRow(val id: Int, val data: String, val timestamp: Long = 0L)
 
 /** What the runner needs from the database; Room in the app, a fake in tests. */
 interface ExtractionStore {
@@ -23,14 +25,48 @@ interface ExtractionStore {
     /** Up to [limit] oldest unhandled UITree rows in chronological order (for session-window dedupe). */
     fun nextUnhandledRows(limit: Int): List<StoredRow> = listOfNotNull(nextUnhandledRow())
 
+    /** All unhandled UITree rows with `timestamp in [startMs, endMs)` in chronological order. */
+    fun unhandledRowsInRange(startMs: Long, endMs: Long): List<StoredRow> =
+        nextUnhandledRows(Int.MAX_VALUE).filter { it.timestamp in startMs until endMs }
+
+    /** Unhandled UITree rows matching [rowIds] in chronological order. */
+    fun unhandledRowsByIds(rowIds: List<Int>): List<StoredRow> {
+        val wanted = rowIds.toSet()
+        return nextUnhandledRows(Int.MAX_VALUE).filter { it.id in wanted }
+    }
+
     /** Adds the readings and flags the row, in one transaction. */
     fun saveHandled(rowId: Int, readings: List<LogData>)
+
+    /** Flags rows with [FLAG_EXTRACTION_HANDLED] without emitting readings (non-LLM / over-quota). */
+    fun flagRows(rowIds: List<Int>) {
+        rowIds.forEach { saveHandled(it, emptyList()) }
+    }
 
     /** Flags every unhandled UITree row; returns how many. */
     fun flagAllUnhandled(): Int
 
     /** Remaining unhandled UITree rows for progress logging, or -1 if unavailable. */
     fun countUnhandled(): Int = -1
+}
+
+/**
+ * Persisted daily session-sampling plan on disk. Keeps the selected sessions and their shuffled
+ * execution order identical across WorkManager ~10-minute stops, restarts, and OOM/native crashes.
+ */
+class DailyPlanStore(private val file: File) {
+    fun read(): DailySamplingPlan? = runCatching { Json.decodeFromString<DailySamplingPlan>(file.readText()) }.getOrNull()
+
+    fun write(plan: DailySamplingPlan) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.path + ".tmp")
+        tmp.writeText(Json.encodeToString(plan))
+        tmp.renameTo(file)
+    }
+
+    fun clear() {
+        file.delete()
+    }
 }
 
 /**
@@ -67,6 +103,7 @@ class RunSummary {
     var snapshotsSeen = 0
     var snapshotsOfConfiguredApps = 0
     var snapshotsExtracted = 0
+    var snapshotsSkippedByQuota = 0
     var calls = 0
     var callErrors = 0
     var callsDeduplicated = 0
@@ -142,7 +179,11 @@ class ExtractionRunner(
     private val openEngine: () -> EngineOpening,
     private val runId: String,
     private val now: () -> Long = System::currentTimeMillis,
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
+    private val allowToday: Boolean = true,
+    private val dailyPlanStore: DailyPlanStore? = null,
     private val onEngineOpened: (backend: String, initMs: Long, gpuError: String?) -> Unit = { _, _, _ -> },
+    private val onDayPlanned: (DailySamplingPlan) -> Unit = {},
     private val onCallFinished: (CallProgress) -> Unit = {},
     private val onRowHandled: (RowProgress) -> Unit = {}
 ) {
@@ -187,6 +228,7 @@ class ExtractionRunner(
         val attempt: Int,
         val snapshotsSeen: Int,
         val snapshotsOfConfiguredApps: Int,
+        val snapshotsSkippedByQuota: Int,
         val snapshots: List<PlannedSnapshot>
     )
 
@@ -205,109 +247,240 @@ class ExtractionRunner(
 
     fun run(shouldContinue: () -> Boolean): RunSummary {
         val summary = RunSummary()
-        if (store.nextUnhandledRow() == null) return summary
+        val policy = DailySamplingPolicy(
+            sampleRate = config.sampleRate,
+            minSnapshotsPerAppPerDay = config.minSnapshotsPerAppPerDay,
+            maxSnapshotsPerAppPerDay = config.maxSnapshotsPerAppPerDay
+        )
+        val configHash = dailySamplingConfigHash(hints.keys, policy)
+        val today = Instant.ofEpochMilli(now()).atZone(zoneId).toLocalDate()
         val previous = state.read()
+        var crashedRow = previous?.takeIf { it.phase == PHASE_ROW }
 
-        val engineAttempt = if (previous?.phase == PHASE_ENGINE) previous.attempts + 1 else 1
-        if (engineAttempt > MAX_ATTEMPTS) {
-            summary.engineErrors += "the process died while starting the engine $MAX_ATTEMPTS times"
-            return engineFailed(summary)
-        }
-        state.write(RunState.Marker(PHASE_ENGINE, attempts = engineAttempt))
-        val engine = when (val opening = openEngine()) {
-            is EngineOpening.Failed -> {
-                summary.engineErrors += opening.errors
-                return engineFailed(summary)
-            }
-            is EngineOpening.Opened -> {
-                summary.backend = opening.engine.backend
-                summary.gpuError = opening.gpuError
-                summary.engineInitMs = opening.initMs
-                onEngineOpened(opening.engine.backend, opening.initMs, opening.gpuError)
-                opening.engine
-            }
-        }
+        var engine: ExtractionEngine? = null
+        var watcher: Thread? = null
+        var anyWorkDone = false
 
-        // ends a running call when the work is stopped, so the run can finish before Android kills it
-        val watcher = Thread {
-            try {
-                while (shouldContinue()) Thread.sleep(WATCH_INTERVAL_MS)
-                engine.cancel()
-            } catch (_: InterruptedException) {
+        fun ensureEngine(): ExtractionEngine? {
+            engine?.let { return it }
+            val engineAttempt = if (previous?.phase == PHASE_ENGINE) previous.attempts + 1 else 1
+            if (engineAttempt > MAX_ATTEMPTS) {
+                summary.engineErrors += "the process died while starting the engine $MAX_ATTEMPTS times"
+                engineFailed(summary)
+                return null
             }
-        }.apply { isDaemon = true; start() }
+            state.write(RunState.Marker(PHASE_ENGINE, attempts = engineAttempt))
+            val opened = when (val opening = openEngine()) {
+                is EngineOpening.Failed -> {
+                    summary.engineErrors += opening.errors
+                    engineFailed(summary)
+                    return null
+                }
+                is EngineOpening.Opened -> {
+                    summary.backend = opening.engine.backend
+                    summary.gpuError = opening.gpuError
+                    summary.engineInitMs = opening.initMs
+                    onEngineOpened(opening.engine.backend, opening.initMs, opening.gpuError)
+                    opening.engine
+                }
+            }
+            engine = opened
+            // ends a running call when the work is stopped, so the run can finish before Android kills it
+            watcher = Thread {
+                try {
+                    while (shouldContinue()) Thread.sleep(WATCH_INTERVAL_MS)
+                    opened.cancel()
+                } catch (_: InterruptedException) {
+                }
+            }.apply { isDaemon = true; start() }
+            return opened
+        }
 
         val segmentCache = newSegmentCache()
         try {
-            var crashedRow = previous?.takeIf { it.phase == PHASE_ROW }
             while (true) {
                 if (!shouldContinue()) {
                     summary.outcome = OUTCOME_STOPPED
                     break
                 }
-                val batch = store.nextUnhandledRows(MAX_SESSION_ROWS)
-                if (batch.isEmpty()) {
-                    summary.outcome = OUTCOME_DONE
-                    break
-                }
-                val firstRow = batch.first()
-                val firstAttempt = if (crashedRow?.rowId == firstRow.id) crashedRow.attempts + 1 else 1
-                crashedRow = null
 
-                val firstSnapshots = try {
-                    decodeUiTreeBatch(firstRow.data)
-                } catch (_: Exception) {
-                    summary.rowsUndecodable++
-                    store.saveHandled(firstRow.id, emptyList())
-                    continue
-                }
-                val firstSelected = firstSnapshots.filter { it.appPackage in hints }
-                val firstSampled = firstSelected.filter { isSampled(it.snapshotId, config.sampleRate) }
+                val decodedCache = HashMap<Int, List<BatchSnapshot>>()
+                val persisted = dailyPlanStore?.read()?.takeIf { it.configHash == configHash }
+                val activePlan: DailySamplingPlan = if (persisted != null && hasPendingRows(persisted)) {
+                    persisted
+                } else {
+                    if (persisted != null) dailyPlanStore.clear()
+                    val oldest = store.nextUnhandledRow()
+                    if (oldest == null) {
+                        summary.outcome = if (anyWorkDone) OUTCOME_DONE else OUTCOME_NOTHING_TO_DO
+                        break
+                    }
+                    val day = Instant.ofEpochMilli(oldest.timestamp).atZone(zoneId).toLocalDate()
+                    if (!allowToday && !day.isBefore(today)) {
+                        summary.outcome = if (anyWorkDone) OUTCOME_DONE else OUTCOME_NOTHING_TO_DO
+                        break
+                    }
+                    val dayStartMs = day.atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    val dayEndMs = day.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    val dayRows = store.unhandledRowsInRange(dayStartMs, dayEndMs)
+                    if (dayRows.isEmpty()) {
+                        summary.outcome = if (anyWorkDone) OUTCOME_DONE else OUTCOME_NOTHING_TO_DO
+                        break
+                    }
 
-                if (firstAttempt > MAX_ATTEMPTS) {
-                    summary.snapshotsSeen += firstSnapshots.size
-                    summary.snapshotsOfConfiguredApps += firstSelected.size
-                    summary.rowsCrashed++
-                    store.saveHandled(firstRow.id, firstSampled.map { crashedReading(it) })
-                    continue
-                }
-                if (firstSampled.isEmpty()) {
-                    // Non-configured or unsampled row: flag immediately without buffering
-                    val rowStart = System.nanoTime()
-                    summary.snapshotsSeen += firstSnapshots.size
-                    summary.snapshotsOfConfiguredApps += firstSelected.size
-                    store.saveHandled(firstRow.id, emptyList())
-                    summary.rowsHandled++
-                    onRowHandled(
-                        RowProgress(
-                            rowId = firstRow.id,
-                            rowsHandled = summary.rowsHandled,
-                            remainingRows = store.countUnhandled(),
-                            snapshotsSeen = firstSnapshots.size,
-                            snapshotsExtracted = 0,
-                            calls = 0,
-                            callsDeduplicated = 0,
-                            callsContained = 0,
-                            callErrors = 0,
-                            wallMs = (System.nanoTime() - rowStart) / 1_000_000
-                        )
+                    val decodableRowIds = mutableListOf<Int>()
+                    val configuredRefs = mutableListOf<DailySnapshotRef>()
+                    for (row in dayRows) {
+                        val snaps = try {
+                            decodeUiTreeBatch(row.data)
+                        } catch (_: Exception) {
+                            summary.rowsUndecodable++
+                            store.saveHandled(row.id, emptyList())
+                            anyWorkDone = true
+                            continue
+                        }
+                        decodedCache[row.id] = snaps
+                        decodableRowIds += row.id
+                        for (snap in snaps) {
+                            if (snap.appPackage in hints) {
+                                configuredRefs += DailySnapshotRef(row.id, snap.snapshotId, snap.appPackage, snap.timestamp)
+                            }
+                        }
+                    }
+
+                    val plan = planDailySessions(
+                        date = day.toString(),
+                        allDayRowIds = decodableRowIds,
+                        configuredSnapshots = configuredRefs,
+                        configuredPackages = hints.keys,
+                        policy = policy,
+                        sessionGapMs = SESSION_GAP_MS,
+                        maxSessionRows = MAX_SESSION_ROWS
                     )
-                    continue
+                    onDayPlanned(plan)
+                    if (plan.sessions.isNotEmpty()) {
+                        dailyPlanStore?.write(plan)
+                    }
+                    if (plan.skippedRowIds.isNotEmpty()) {
+                        for (rowId in plan.skippedRowIds) {
+                            val snaps = decodedCache[rowId].orEmpty()
+                            val configured = snaps.count { it.appPackage in hints }
+                            summary.snapshotsSeen += snaps.size
+                            summary.snapshotsOfConfiguredApps += configured
+                            summary.snapshotsSkippedByQuota += configured
+                            summary.rowsHandled++
+                        }
+                        store.flagRows(plan.skippedRowIds)
+                        anyWorkDone = true
+                    }
+                    if (plan.sessions.isEmpty()) {
+                        dailyPlanStore?.clear()
+                        continue
+                    }
+                    plan
                 }
 
-                val sessionWindow = buildSessionWindow(batch, firstRow, firstAttempt, firstSnapshots, firstSelected, firstSampled)
-                if (!handleSessionWindow(sessionWindow, engine, summary, segmentCache, shouldContinue)) {
-                    summary.outcome = OUTCOME_STOPPED
-                    break
+                var stopped = false
+                for (session in activePlan.sessions) {
+                    if (!shouldContinue()) {
+                        summary.outcome = OUTCOME_STOPPED
+                        stopped = true
+                        break
+                    }
+                    val remainingRows = store.unhandledRowsByIds(session.rowIds)
+                    if (remainingRows.isEmpty()) continue
+
+                    val plannedWindow = mutableListOf<PlannedRow>()
+                    val p = Params()
+                    var nextSegId = 0
+                    for (row in remainingRows) {
+                        val attempt = if (crashedRow?.rowId == row.id) crashedRow.attempts + 1 else 1
+                        if (crashedRow?.rowId == row.id) crashedRow = null
+
+                        val snaps = decodedCache[row.id] ?: try {
+                            decodeUiTreeBatch(row.data)
+                        } catch (_: Exception) {
+                            summary.rowsUndecodable++
+                            store.saveHandled(row.id, emptyList())
+                            anyWorkDone = true
+                            continue
+                        }
+                        val selected = snaps.filter { it.appPackage in hints }
+                        val sampled = selected.filter { it.snapshotId in activePlan.selectedSnapshotIds }
+                        val skippedInRow = selected.size - sampled.size
+
+                        if (attempt > MAX_ATTEMPTS) {
+                            summary.snapshotsSeen += snaps.size
+                            summary.snapshotsOfConfiguredApps += selected.size
+                            summary.snapshotsSkippedByQuota += skippedInRow
+                            summary.rowsCrashed++
+                            store.saveHandled(row.id, sampled.map { crashedReading(it) })
+                            anyWorkDone = true
+                            continue
+                        }
+                        if (sampled.isEmpty()) {
+                            summary.snapshotsSeen += snaps.size
+                            summary.snapshotsOfConfiguredApps += selected.size
+                            summary.snapshotsSkippedByQuota += skippedInRow
+                            store.saveHandled(row.id, emptyList())
+                            summary.rowsHandled++
+                            anyWorkDone = true
+                            continue
+                        }
+
+                        val plannedSnaps = sampled.map { snap ->
+                            val plan = planCalls(toTree(rawNodesFromJson(snap.nodes)), snap.appPackage, hints[snap.appPackage], p)
+                            val entries = plan.calls.map { call ->
+                                val seg = plan.screen.segments[call.segmentIndex]
+                                PlannedSegmentEntry(
+                                    id = nextSegId++,
+                                    rowId = row.id,
+                                    rowAttempt = attempt,
+                                    snapshot = snap,
+                                    call = call,
+                                    segmentCount = plan.calls.size,
+                                    normalizedLines = segmentNormalizedLines(seg, p),
+                                    clipCount = (if (seg.clippedTop) 1 else 0) + (if (seg.clippedBottom) 1 else 0)
+                                )
+                            }
+                            PlannedSnapshot(snap, plan, entries)
+                        }
+                        plannedWindow += PlannedRow(
+                            row = row,
+                            attempt = attempt,
+                            snapshotsSeen = snaps.size,
+                            snapshotsOfConfiguredApps = selected.size,
+                            snapshotsSkippedByQuota = skippedInRow,
+                            snapshots = plannedSnaps
+                        )
+                    }
+
+                    if (plannedWindow.isEmpty()) continue
+                    val activeEngine = ensureEngine() ?: return summary
+                    anyWorkDone = true
+                    if (!handleSessionWindow(plannedWindow, activeEngine, summary, segmentCache, shouldContinue)) {
+                        summary.outcome = OUTCOME_STOPPED
+                        stopped = true
+                        break
+                    }
                 }
+                if (stopped) break
+                dailyPlanStore?.clear()
             }
         } finally {
-            summary.prefixCacheError = engine.prefixCacheError
-            watcher.interrupt()
-            engine.close()
-            state.clear()
+            engine?.let {
+                summary.prefixCacheError = it.prefixCacheError
+                watcher?.interrupt()
+                it.close()
+                state.clear()
+            }
         }
         return summary
+    }
+
+    private fun hasPendingRows(plan: DailySamplingPlan): Boolean {
+        val allIds = plan.sessions.flatMap { it.rowIds }
+        return allIds.isNotEmpty() && store.unhandledRowsByIds(allIds).isNotEmpty()
     }
 
     /**
@@ -320,67 +493,16 @@ class ExtractionRunner(
         summary.outcome = OUTCOME_MODEL_UNAVAILABLE
         summary.engineErrors += reason
         summary.rowsFlaggedWithoutExtraction = store.flagAllUnhandled()
+        dailyPlanStore?.clear()
         return summary
     }
 
     private fun engineFailed(summary: RunSummary): RunSummary {
         summary.outcome = OUTCOME_ENGINE_FAILED
         summary.rowsFlaggedWithoutExtraction = store.flagAllUnhandled()
+        dailyPlanStore?.clear()
         state.clear()
         return summary
-    }
-
-    private fun buildSessionWindow(
-        batch: List<StoredRow>,
-        firstRow: StoredRow,
-        firstAttempt: Int,
-        firstSnapshots: List<BatchSnapshot>,
-        firstSelected: List<BatchSnapshot>,
-        firstSampled: List<BatchSnapshot>
-    ): List<PlannedRow> {
-        val p = Params()
-        var nextSegId = 0
-        fun planRow(
-            row: StoredRow,
-            attempt: Int,
-            snapshots: List<BatchSnapshot>,
-            selected: List<BatchSnapshot>,
-            sampled: List<BatchSnapshot>
-        ): PlannedRow {
-            val plannedSnaps = sampled.map { snap ->
-                val plan = planCalls(toTree(rawNodesFromJson(snap.nodes)), snap.appPackage, hints[snap.appPackage], p)
-                val entries = plan.calls.map { call ->
-                    val seg = plan.screen.segments[call.segmentIndex]
-                    PlannedSegmentEntry(
-                        id = nextSegId++,
-                        rowId = row.id,
-                        rowAttempt = attempt,
-                        snapshot = snap,
-                        call = call,
-                        segmentCount = plan.calls.size,
-                        normalizedLines = segmentNormalizedLines(seg, p),
-                        clipCount = (if (seg.clippedTop) 1 else 0) + (if (seg.clippedBottom) 1 else 0)
-                    )
-                }
-                PlannedSnapshot(snap, plan, entries)
-            }
-            return PlannedRow(row, attempt, snapshots.size, selected.size, plannedSnaps)
-        }
-
-        val window = mutableListOf(planRow(firstRow, firstAttempt, firstSnapshots, firstSelected, firstSampled))
-        var lastTs = firstSampled.maxOf { it.timestamp }
-        for (row in batch.drop(1)) {
-            val snaps = runCatching { decodeUiTreeBatch(row.data) }.getOrNull() ?: break
-            val selected = snaps.filter { it.appPackage in hints }
-            val sampled = selected.filter { isSampled(it.snapshotId, config.sampleRate) }
-            if (sampled.isNotEmpty()) {
-                val earliest = sampled.minOf { it.timestamp }
-                if (earliest - lastTs > SESSION_GAP_MS) break
-                lastTs = maxOf(lastTs, sampled.maxOf { it.timestamp })
-            }
-            window += planRow(row, attempt = 1, snaps, selected, sampled)
-        }
-        return window
     }
 
     /** false when the run was stopped before the window finished; completed rows are already saved */
@@ -417,6 +539,7 @@ class ExtractionRunner(
             val errorsBefore = summary.callErrors
             summary.snapshotsSeen += plannedRow.snapshotsSeen
             summary.snapshotsOfConfiguredApps += plannedRow.snapshotsOfConfiguredApps
+            summary.snapshotsSkippedByQuota += plannedRow.snapshotsSkippedByQuota
 
             val readings = mutableListOf<LogData>()
             for (plannedSnap in plannedRow.snapshots) {

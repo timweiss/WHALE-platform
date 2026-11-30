@@ -28,6 +28,9 @@ export interface ContentExtractionConfig {
   packages: { packageName: string; hint: string | null }[];
   // share of a configured app's snapshots that is extracted, (0, 1]
   sampleRate: number;
+  // optional per-app daily snapshot floor and hard ceiling (session-level sampling)
+  minSnapshotsPerAppPerDay?: number | null;
+  maxSnapshotsPerAppPerDay?: number | null;
 }
 
 /**

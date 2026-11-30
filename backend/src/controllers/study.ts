@@ -33,7 +33,16 @@ const ContentExtractionBody = z
         { message: 'package names must be unique' },
       ),
     sampleRate: z.number().gt(0).lte(1).default(1),
+    minSnapshotsPerAppPerDay: z.int().positive().nullable().optional(),
+    maxSnapshotsPerAppPerDay: z.int().positive().nullable().optional(),
   })
+  .refine(
+    (c) =>
+      c.minSnapshotsPerAppPerDay == null ||
+      c.maxSnapshotsPerAppPerDay == null ||
+      c.maxSnapshotsPerAppPerDay >= c.minSnapshotsPerAppPerDay,
+    { message: 'maxSnapshotsPerAppPerDay must be >= minSnapshotsPerAppPerDay' },
+  )
   .nullable()
   .optional();
 

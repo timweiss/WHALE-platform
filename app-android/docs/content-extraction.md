@@ -19,7 +19,9 @@ Content extraction is configured per study, in `contentExtraction` (`null` or ab
     { "packageName": "com.instagram.android", "hint": "App-specific notes:\n- ..." },
     { "packageName": "com.zhiliaoapp.musically", "hint": null }
   ],
-  "sampleRate": 1
+  "sampleRate": 0.1,
+  "minSnapshotsPerAppPerDay": 100,
+  "maxSnapshotsPerAppPerDay": 400
 }
 ```
 
@@ -32,8 +34,16 @@ Content extraction is configured per study, in `contentExtraction` (`null` or ab
   `app-android/scripts/export_content_extraction_golden.py` (`hints/<package>.txt`) and paste the
   file's content unchanged; the app inserts it verbatim, otherwise the prompt differs from the
   harness's. `null`: no hint block (untested in the harness for D).
-- **`sampleRate`:** the share of a configured app's screens that is extracted, more than 0 and at
-  most 1, default 1.
+- **`sampleRate`:** share of each configured app's daily snapshots to extract, `(0, 1]`, default `1`.
+- **`minSnapshotsPerAppPerDay` / `maxSnapshotsPerAppPerDay`:** optional per-app daily snapshot
+  floor and hard ceiling. For each completed local day, the runner computes
+  `target = min(dayTotal, min(max ?: ∞, max(min ?: 0, round(dayTotal * sampleRate))))`, partitions
+  each app's snapshots into 2-minute sessions, deterministically shuffles sessions across the day
+  (avoiding morning bias while preserving Tier 1 + Tier 2w dedupe inside whole sessions), and
+  persists the selection/order in `daily-plan.json` so ~10-minute WorkManager restarts resume
+  identically. Non-configured and over-quota rows are flagged `content_extraction_done` immediately;
+  scheduled runs defer today's in-progress rows until after midnight (manual runs and post-study
+  runs include today).
 
 The backend validates the object when a study is created or updated (`PUT` replaces it, like every
 field; without `contentExtraction` it is removed).

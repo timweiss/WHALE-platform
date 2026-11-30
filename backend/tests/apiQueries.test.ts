@@ -1000,12 +1000,39 @@ describe('content extraction config', () => {
     ],
     ['a sample rate of 0', { sampleRate: 0 }],
     ['a sample rate above 1', { sampleRate: 1.5 }],
+    ['a non-positive minSnapshotsPerAppPerDay', { minSnapshotsPerAppPerDay: 0 }],
+    ['a non-positive maxSnapshotsPerAppPerDay', { maxSnapshotsPerAppPerDay: -5 }],
+    [
+      'maxSnapshotsPerAppPerDay below minSnapshotsPerAppPerDay',
+      { minSnapshotsPerAppPerDay: 200, maxSnapshotsPerAppPerDay: 100 },
+    ],
   ])('should reject %s', async (_, change) => {
     const res = await createStudy({
       ...dummyStudy,
       contentExtraction: { ...contentExtraction, ...change },
     });
     expect(res.statusCode).toBe(400);
+  });
+
+  test('should accept and return optional daily per-app snapshot bounds', async () => {
+    const created = await createStudy({
+      ...dummyStudy,
+      contentExtraction: {
+        ...contentExtraction,
+        sampleRate: 0.1,
+        minSnapshotsPerAppPerDay: 100,
+        maxSnapshotsPerAppPerDay: 400,
+      },
+    });
+    expect(created.statusCode).toBe(200);
+
+    const res = await request(app).get(`/v1/study/${created.body.id}`);
+    expect(res.body.contentExtraction).toEqual({
+      ...contentExtraction,
+      sampleRate: 0.1,
+      minSnapshotsPerAppPerDay: 100,
+      maxSnapshotsPerAppPerDay: 400,
+    });
   });
 
   test('should be replaced by an update, and removed without it', async () => {

@@ -40,6 +40,8 @@ class BufferedLogWriterTest {
         override fun deleteExpiredUnsatisfied(now: Long): Int = 0
         override fun nextWithoutFlag(sensorName: String, flag: String): LogData? = null
         override fun nextWithoutFlagBatch(sensorName: String, flag: String, limit: Int): List<LogData> = emptyList()
+        override fun unhandledWithoutFlagInRange(sensorName: String, flag: String, startMs: Long, endMs: Long): List<LogData> = emptyList()
+        override fun unhandledWithoutFlagByIds(sensorName: String, flag: String, ids: List<Int>): List<LogData> = emptyList()
         override fun countWithoutFlag(sensorName: String, flag: String): Int = 0
         override fun flagAll(sensorName: String, flag: String) {}
     }

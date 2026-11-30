@@ -17,7 +17,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneOffset
 import java.util.Base64
 import java.util.zip.GZIPOutputStream
 
@@ -450,5 +452,130 @@ class ExtractionRunnerTest {
             )
         )
         assertTrue(contained.isEmpty())
+    }
+
+    @Test
+    fun dailyPlanPersistsAcrossRestartsFlagsNonLlmImmediatelyAndDefersTodayOnScheduledRuns() {
+        val utc = ZoneOffset.UTC
+        val yesterday = LocalDate.of(2026, 11, 29)
+        val today = LocalDate.of(2026, 11, 30)
+        val yStart = yesterday.atStartOfDay(utc).toInstant().toEpochMilli()
+        val tStart = today.atStartOfDay(utc).toInstant().toEpochMilli()
+
+        fun timedRow(id: Int, ts: Long, vararg snaps: Pair<String, String>): StoredRow {
+            val batch = JSONObject().put("timestamp", ts).put("count", snaps.size).put("snapshots", JSONArray(
+                snaps.mapIndexed { idx, (sid, app) ->
+                    JSONObject().put("snapshotId", sid).put("timestamp", ts + idx * 500L).put("appPackage", app)
+                        .put("framework", "VIEW").put("skeleton", JSONObject().put("signature", "s").put("nodes", fixture.getJSONArray("nodes")))
+                }
+            ))
+            val gz = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(batch.toString().toByteArray()) } }
+            return StoredRow(id, Base64.getEncoder().encodeToString(gz.toByteArray()), timestamp = ts)
+        }
+
+        // Case A: Only non-LLM rows -> flagged immediately without opening the LLM engine
+        val nonLlmStore = FakeStore(listOf(timedRow(1, yStart + 10_000L, "other-1" to "com.other")))
+        val planFile = File(dir, "daily-plan.json")
+        val planStore = DailyPlanStore(planFile)
+        val sNonLlm = ExtractionRunner(
+            config = config,
+            store = nonLlmStore,
+            state = state,
+            openEngine = { engineOpened++; error("engine must not be opened for non-LLM rows") },
+            runId = "non-llm",
+            now = { tStart + 3_600_000L },
+            zoneId = utc,
+            allowToday = false,
+            dailyPlanStore = planStore
+        ).run { true }
+        assertEquals(OUTCOME_DONE, sNonLlm.outcome)
+        assertEquals(0, engineOpened)
+        assertEquals(1, sNonLlm.rowsHandled)
+        assertTrue(nonLlmStore.unhandled.isEmpty())
+        assertFalse(planFile.exists())
+
+        // Case B: Yesterday has 6 separate 2-min-gapped sessions (1 snapshot each) + 1 non-LLM row,
+        // and Today has 1 session. Policy: sampleRate=0.5, min=2, max=3 -> target=3 sessions for yesterday.
+        val quotaCfg = ContentExtractionConfig(
+            model = ContentExtractionModel("ab".repeat(32), 1),
+            packages = listOf(ContentExtractionPackage(feedApp, hint = null)),
+            sampleRate = 0.5,
+            minSnapshotsPerAppPerDay = 2,
+            maxSnapshotsPerAppPerDay = 3
+        )
+        val rows = (1..6).map { i ->
+            timedRow(i, yStart + i * 600_000L, "y-$i" to feedApp)
+        } + listOf(
+            timedRow(7, yStart + 4_000_000L, "other-y" to "com.other"),
+            timedRow(8, tStart + 60_000L, "today-1" to feedApp)
+        )
+        val store = FakeStore(rows)
+
+        // First scheduled run stops right after finishing and saving the 1st selected session
+        val processedOrder = mutableListOf<Int>()
+        val plannedDays = mutableListOf<DailySamplingPlan>()
+        val run1 = ExtractionRunner(
+            config = quotaCfg,
+            store = store,
+            state = state,
+            openEngine = { EngineOpening.Opened(FakeEngine { ok() }, 1, null) },
+            runId = "run-1",
+            now = { tStart + 3_600_000L },
+            zoneId = utc,
+            allowToday = false,
+            dailyPlanStore = planStore,
+            onDayPlanned = { plannedDays += it },
+            onRowHandled = { processedOrder += it.rowId }
+        ).run { processedOrder.isEmpty() }
+
+        assertEquals(OUTCOME_STOPPED, run1.outcome)
+        assertEquals(1, plannedDays.size)
+        val firstPlan = plannedDays.single()
+        assertEquals(3, firstPlan.sessions.size)
+        assertEquals(4, firstPlan.skippedRowIds.size) // 3 over-quota + 1 non-LLM row flagged immediately!
+        assertEquals(3, run1.snapshotsSkippedByQuota)
+        assertTrue(planFile.exists()) // persisted for restart!
+        // All 4 skipped rows + 1 extracted row are already flagged; 2 selected rows + today's row 8 remain
+        assertEquals(3, store.unhandled.size)
+        assertTrue(store.unhandled.any { it.id == 8 })
+
+        // Second scheduled run resumes the exact persisted plan without replanning, finishes yesterday,
+        // deletes daily-plan.json, and still leaves today's row 8 untouched!
+        val run2 = ExtractionRunner(
+            config = quotaCfg,
+            store = store,
+            state = state,
+            openEngine = { EngineOpening.Opened(FakeEngine { ok() }, 1, null) },
+            runId = "run-2",
+            now = { tStart + 4_500_000L },
+            zoneId = utc,
+            allowToday = false,
+            dailyPlanStore = planStore,
+            onDayPlanned = { plannedDays += it },
+            onRowHandled = { processedOrder += it.rowId }
+        ).run { true }
+
+        assertEquals(OUTCOME_DONE, run2.outcome)
+        assertEquals(1, plannedDays.size) // did NOT replan yesterday!
+        assertEquals(firstPlan.sessions.flatMap { it.rowIds }, processedOrder) // exact persisted order!
+        assertFalse(planFile.exists())
+        // Today's row 8 is still deferred on scheduled runs
+        assertEquals(listOf(8), store.unhandled.map { it.id })
+
+        // Manual run (allowToday = true) processes today's row 8 immediately
+        val run3 = ExtractionRunner(
+            config = quotaCfg,
+            store = store,
+            state = state,
+            openEngine = { EngineOpening.Opened(FakeEngine { ok() }, 1, null) },
+            runId = "run-3",
+            now = { tStart + 5_000_000L },
+            zoneId = utc,
+            allowToday = true,
+            dailyPlanStore = planStore
+        ).run { true }
+        assertEquals(OUTCOME_DONE, run3.outcome)
+        assertTrue(store.unhandled.isEmpty())
+        assertEquals(1, readingsOf(store, 8).size)
     }
 }

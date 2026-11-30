@@ -32,7 +32,11 @@ data class ContentExtractionConfig(
     /** apps whose snapshots are extracted; snapshots of other apps are only flagged */
     val packages: List<ContentExtractionPackage>,
     /** share of a configured app's snapshots that is extracted, (0, 1] */
-    val sampleRate: Double = 1.0
+    val sampleRate: Double = 1.0,
+    /** optional minimum snapshots per configured app per local day (whole-session sampling) */
+    val minSnapshotsPerAppPerDay: Int? = null,
+    /** optional hard ceiling of snapshots per configured app per local day */
+    val maxSnapshotsPerAppPerDay: Int? = null
 )
 
 @Serializable

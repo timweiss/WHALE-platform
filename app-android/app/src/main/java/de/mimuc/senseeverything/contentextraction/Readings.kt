@@ -92,6 +92,8 @@ data class ContentExtractionRunReading(
     val runtime: String,
     val rulesVersion: String,
     val sampleRate: Double,
+    val minSnapshotsPerAppPerDay: Int? = null,
+    val maxSnapshotsPerAppPerDay: Int? = null,
     val backend: String?,
     /** why the GPU engine couldn't be created, when the CPU ran instead */
     val gpuError: String?,
@@ -105,6 +107,8 @@ data class ContentExtractionRunReading(
     val snapshotsSeen: Int,
     val snapshotsOfConfiguredApps: Int,
     val snapshotsExtracted: Int,
+    /** snapshots of configured apps skipped by per-app daily session sampling quota */
+    val snapshotsSkippedByQuota: Int = 0,
     val calls: Int,
     val callErrors: Int,
     /** segment calls avoided by lossless exact deduplication within the run (Tier 1) */

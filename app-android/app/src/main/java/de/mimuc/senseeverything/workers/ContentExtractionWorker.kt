@@ -19,6 +19,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import de.mimuc.senseeverything.api.model.ContentExtractionConfig
 import de.mimuc.senseeverything.contentextraction.ContentExtractionRunReading
+import de.mimuc.senseeverything.contentextraction.DailyPlanStore
 import de.mimuc.senseeverything.contentextraction.DownloadFailures
 import de.mimuc.senseeverything.contentextraction.ExtractionRunner
 import de.mimuc.senseeverything.contentextraction.ExtractionWindow
@@ -112,6 +113,7 @@ class ContentExtractionWorker @AssistedInject constructor(
 
         if (manual) withContext(Dispatchers.IO) { setForegroundIfPossible() }
 
+        val studyEnded = dataStore.studyStateFlow.first() == StudyState.ENDED
         // a stop must not cancel this: the runner notices it, ends the running call and still
         // writes the run reading; the database calls are blocking
         withContext(NonCancellable + Dispatchers.IO) {
@@ -120,7 +122,7 @@ class ContentExtractionWorker @AssistedInject constructor(
                 WHALELog.i(TAG, "Another extraction run is active")
             } else {
                 lock.use {
-                    val outcome = runExtraction(config, root, trigger)
+                    val outcome = runExtraction(config, root, trigger, allowToday = manual || studyEnded)
                     if (!manual && leavesNoBacklog(outcome)) finishIfStudyEnded()
                 }
             }
@@ -129,7 +131,12 @@ class ContentExtractionWorker @AssistedInject constructor(
     }
 
     /** Returns the run's outcome. */
-    private fun runExtraction(config: ContentExtractionConfig, root: File, trigger: String): String {
+    private fun runExtraction(
+        config: ContentExtractionConfig,
+        root: File,
+        trigger: String,
+        allowToday: Boolean
+    ): String {
         val runId = UUID.randomUUID().toString()
         val startedAt = System.currentTimeMillis()
         val cpuStart = Measurements.cpuMs()
@@ -144,9 +151,21 @@ class ContentExtractionWorker @AssistedInject constructor(
             state = RunState(File(root, "run-state.json")),
             openEngine = { LiteRtExtractionEngine.open(ModelStore.modelFile(root, config.model.sha256), cacheDir) },
             runId = runId,
+            allowToday = allowToday,
+            dailyPlanStore = DailyPlanStore(File(root, "daily-plan.json")),
             onEngineOpened = { backend, initMs, gpuError ->
                 val fallbackNote = if (gpuError != null) " (gpu failed: $gpuError)" else ""
                 WHALELog.i(TAG, "Run $runId: engine ready on $backend in $initMs ms$fallbackNote")
+            },
+            onDayPlanned = { plan ->
+                val perApp = if (plan.appStats.isEmpty()) "no configured apps" else plan.appStats.joinToString("; ") { s ->
+                    "${s.appPackage}: ${s.sessionsSelected}/${s.sessionsTotal} sessions (${s.snapshotsSelected}/${s.snapshotsTotal} snaps, target=${s.targetSnapshots})"
+                }
+                WHALELog.i(
+                    TAG,
+                    "Run $runId: planned ${plan.date} -> ${plan.sessions.size} sessions, " +
+                            "${plan.skippedRowIds.size} rows flagged immediately ($perApp)"
+                )
             },
             onCallFinished = { c ->
                 val tag = "Run $runId: row ${c.rowId} ${c.snapshotId.take(8)} seg ${c.segmentIndex + 1}/${c.segmentCount} (${c.appPackage})"
@@ -193,6 +212,8 @@ class ContentExtractionWorker @AssistedInject constructor(
             runtime = LiteRtExtractionEngine.RUNTIME,
             rulesVersion = RULES_VERSION,
             sampleRate = config.sampleRate,
+            minSnapshotsPerAppPerDay = config.minSnapshotsPerAppPerDay,
+            maxSnapshotsPerAppPerDay = config.maxSnapshotsPerAppPerDay,
             backend = summary.backend,
             gpuError = summary.gpuError,
             engineInitMs = summary.engineInitMs,
@@ -204,6 +225,7 @@ class ContentExtractionWorker @AssistedInject constructor(
             snapshotsSeen = summary.snapshotsSeen,
             snapshotsOfConfiguredApps = summary.snapshotsOfConfiguredApps,
             snapshotsExtracted = summary.snapshotsExtracted,
+            snapshotsSkippedByQuota = summary.snapshotsSkippedByQuota,
             calls = summary.calls,
             callErrors = summary.callErrors,
             callsDeduplicated = summary.callsDeduplicated,
