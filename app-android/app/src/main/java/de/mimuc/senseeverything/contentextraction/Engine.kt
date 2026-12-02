@@ -35,12 +35,12 @@ interface ExtractionEngine : AutoCloseable {
     /** "gpu" or "cpu" */
     val backend: String
 
-    /** One user message, answered under [RESPONSE_SCHEMA_JSON]. Blocking. */
+    /** One user message, answered under [STRICT_RESPONSE_SCHEMA_JSON]. Blocking. */
     fun generate(prompt: String): EngineCall
 
     /**
      * Same call split into a reusable static [prefix] (rules + format + app hints) and the
-     * per-segment [userMessage]. Implementations that support KV-cache cloning prefill [prefix]
+     * per-screen [userMessage]. Implementations that support KV-cache cloning prefill [prefix]
      * once and clone it per call; others fall back to [generate] with the combined prompt.
      */
     fun generate(prefix: String, userMessage: String): EngineCall = generate("$prefix\n$userMessage")

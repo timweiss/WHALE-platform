@@ -21,7 +21,7 @@ data class ContentExtractionModel(
 @Serializable
 data class ContentExtractionPackage(
     val packageName: String,
-    /** the app's hint block, rendered by the harness (export_content_extraction_golden.py); inserted verbatim */
+    /** optional app-specific hint text inserted verbatim into the extraction prompt (null for none) */
     val hint: String?
 )
 

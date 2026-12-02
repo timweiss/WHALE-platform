@@ -219,8 +219,6 @@
             android:name=".workers.ContentExtractionWorkerService"
             android:exported="false"
             android:process=":extraction" />
-        <!-- the vendor libraries LiteRT's GPU backend loads (libOpenCL.so, ...) are declared by the
-             litert-api dependency's manifest -->
         <service
             android:name=".service.ActivityRecognitionIntentService"
             android:exported="false"

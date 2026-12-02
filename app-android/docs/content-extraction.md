@@ -1,12 +1,9 @@
 # On-device content extraction
 
 Extracts posts, comments, profiles and other content items from logged UI trees on the phone, with
-Gemma 4 E2B on LiteRT-LM. The pipeline is a port of the harness in ba-auswertung
-(`scripts/python/content_extraction`, frozen configuration D / rows / v1, see PLAN.md and
-DEPLOYMENT.md there). Results and transcripts are uploaded as sensor readings, so they can be
-compared with the harness runs offline.
-
-Status: complete in code, not yet run on a device (`todo/content-extraction/`).
+Gemma 4 E2B on LiteRT-LM using the whole-screen pruned XML pipeline (`v2-xml`: inline horizontal
+rows, strict JSON schema, 1 call per screen, optional per-package hints). Results and transcripts
+are uploaded as sensor readings, so they can be evaluated against offline harness runs.
 
 ## Configuration
 
@@ -30,16 +27,15 @@ Content extraction is configured per study, in `contentExtraction` (`null` or ab
   participant before the download.
 - **`packages`:** the apps whose screens are extracted. Their UI trees must carry text, so each one
   should be in the phases' `uiTreeTextSettings.packages`; the backend does not check this.
-- **`hint`:** the app's hint block exactly as the harness renders it. Export it with
-  `app-android/scripts/export_content_extraction_golden.py` (`hints/<package>.txt`) and paste the
-  file's content unchanged; the app inserts it verbatim, otherwise the prompt differs from the
-  harness's. `null`: no hint block (untested in the harness for D).
+- **`hint`:** optional per-package hint text inserted verbatim into the prompt (`null` for no hint,
+  which is the default evaluated configuration). Avoid legacy flat-row glossaries—hints should be
+  short and XML-native if used.
 - **`sampleRate`:** share of each configured app's daily snapshots to extract, `(0, 1]`, default `1`.
 - **`minSnapshotsPerAppPerDay` / `maxSnapshotsPerAppPerDay`:** optional per-app daily snapshot
   floor and hard ceiling. For each completed local day, the runner computes
   `target = min(dayTotal, min(max ?: ∞, max(min ?: 0, round(dayTotal * sampleRate))))`, partitions
   each app's snapshots into 2-minute sessions, deterministically shuffles sessions across the day
-  (avoiding morning bias while preserving Tier 1 + Tier 2w dedupe inside whole sessions), and
+  (avoiding morning bias while preserving exact whole-screen dedupe inside whole sessions), and
   persists the selection/order in `daily-plan.json` so ~10-minute WorkManager restarts resume
   identically. Non-configured and over-quota rows are flagged `content_extraction_done` immediately;
   scheduled runs defer today's in-progress rows until after midnight (manual runs and post-study
@@ -114,23 +110,15 @@ and CPU time and peak memory of a run cover only the extraction.
   upload without results.
 - **One run at a time:** a lock file (`content_extraction/run.lock`), so a manual and a scheduled run
   never load two models.
-- **Per row** (oldest first, a batch of up to four snapshots): snapshots of configured apps with
-  `isSampled(snapshotId, sampleRate)` are extracted, one call per segment. Two deduplication tiers
-  run automatically:
-  - **Tier 1 (lossless exact):** identical segments within the same run (same app, template hash,
-    normalized `rows` text without line numbers, and clip flags) are extracted once and reused
-    losslessly across snapshots/rows (`callsDeduplicated`, `deduplicatedFromSnapshotId` /
-    `deduplicatedFromSegment`; failed calls are never cached).
-  - **Tier 2w (2-minute session-window strict subset containment):** consecutive rows within a
-    2-minute gap (up to 16 rows) are planned together so clipped scroll-in/scroll-out fragments
-    whose normalized lines (with `MM:SS` video timers masked) are a 100% strict subset of a fuller,
-    no-more-clipped (`clipCount <= subset.clipCount`) segment in the same session skip the model
-    call (`callsContained`, `containedInSnapshotId` / `containedInSegment`). If the canonical
-    superset call fails or yields zero content items, the runner falls back and extracts the subset
-    segment normally.
-  Each row's readings and flag are written in one transaction as soon as all of its snapshots
-  resolve; a run stopped mid-session keeps all already-completed rows and leaves remaining rows for
-  the next run. Each segment call and each handled row logs a progress line (`WHALELog.i`).
+- **Per row** (oldest first, a batch of up to four snapshots): sampled snapshots of configured apps
+  are serialized as a single pruned whole-screen XML block (`planCall`, 1 call per screen).
+  Lossless exact whole-screen deduplication runs automatically within a run: identical screens
+  (same app, template hash, and serialized XML payload) are extracted once and reused across
+  snapshots/rows (`callsDeduplicated`, `deduplicatedFromSnapshotId` / `deduplicatedFromSegment`;
+  failed calls are never cached). Each row's readings and flag are written in one transaction as
+  soon as all of its snapshots finish; a run stopped mid-backlog keeps all already-completed rows
+  and leaves remaining rows for the next run. Each call and each handled row logs a progress line
+  (`WHALELog.i`).
 - **Generation:** LiteRT-LM, GPU first and CPU if the GPU engine can't be created; greedy
   (temperature 0), thinking off, output constrained to the JSON schema, 8192 tokens of context,
   at most 2048 output tokens. A fresh single-message conversation is used per call by default.
@@ -156,8 +144,8 @@ and CPU time and peak memory of a run cover only the extraction.
 | `runId` | the run's `ContentExtractionRun` reading |
 | `snapshotId`, `snapshotTimestamp`, `appPackage` | the UI tree snapshot (join with `UI_Tree_Skeletons`) |
 | `outcome` | `extracted`, or `crashed` (the process died on this row twice; no calls) |
-| `modelSha256`, `runtime`, `backend`, `rulesVersion` | what produced it (`litert-lm 0.20.0`, `gpu`/`cpu`, `v1`) |
-| `segmentationMode` | `anchor` or `whole` |
+| `modelSha256`, `runtime`, `backend`, `rulesVersion` | what produced it (`litert-lm 0.20.0`, `gpu`/`cpu`, `v2-xml`) |
+| `segmentationMode` | `xml` (single whole-screen call) |
 | `calls[]` | per segment: `segment`, `templateHash`, the exact `prompt`, `rawOutput`, `error`, `wallMs`, `prefillTokens`, `decodeTokens`, `prefillTokensPerSecond`, `decodeTokensPerSecond`, `timeToFirstTokenSeconds` |
 | `items[]` | postprocessed items of all calls, each with `_segment` (as in the harness's `predictions.json`) |
 | `droppedItems` | items postprocessing removed |
@@ -199,7 +187,8 @@ counter difference over the run. Scheduled runs happen while charging.
 
 | File | Role |
 |---|---|
-| `contentextraction/Model.kt`, `Preprocess.kt`, `Segmentation.kt`, `Serialize.kt`, `Prompt.kt`, `Postprocess.kt` | port of the harness pipeline |
+| `content-extraction-core` (`Model.kt`, `Preprocess.kt`, `StructuredMarkup.kt`, `Prompt.kt`, `Postprocess.kt`, `DailySessionSampler.kt`, `RunawayLoopDetector.kt`, `TreeLoaderCore.kt`) | shared pure-JVM extraction pipeline (`v2-xml`), postprocessing cleanup, and daily session sampler |
+| `content-extraction-harness` (`Main.kt`, `HarnessBackend.kt`) | offline JVM evaluation harness running the exact `:content-extraction-core` pipeline |
 | `contentextraction/TreeLoader.kt` | snapshot node list (stored batch JSON) to tree; bounds as `Double` from the decimal text |
 | `contentextraction/UploadGating.kt` | the flag and the derived upload requirement |
 | `contentextraction/ModelDownload.kt` | `ModelStore` (files = state), `ModelDownloader` (resume, checks) |
@@ -213,5 +202,4 @@ counter difference over the run. Scheduled runs happen while charging.
 | `backend/src/controllers/contentExtraction.ts` | authenticated model endpoint |
 | `data/StudyRepository.kt` | `uploadConfigFor`: study upload config plus content extraction |
 | `api/model/Study.kt` | `ContentExtractionConfig` |
-| `scripts/export_content_extraction_golden.py` | golden files for the parity test, rendered hints |
 | `backend/src/controllers/study.ts` | validation (`ContentExtractionBody`) |

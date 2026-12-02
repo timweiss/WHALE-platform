@@ -22,7 +22,7 @@ interface ExtractionStore {
     /** oldest UITree row without [FLAG_EXTRACTION_HANDLED], or null */
     fun nextUnhandledRow(): StoredRow?
 
-    /** Up to [limit] oldest unhandled UITree rows in chronological order (for session-window dedupe). */
+    /** Up to [limit] oldest unhandled UITree rows in chronological order. */
     fun nextUnhandledRows(limit: Int): List<StoredRow> = listOfNotNull(nextUnhandledRow())
 
     /** All unhandled UITree rows with `timestamp in [startMs, endMs)` in chronological order. */
@@ -112,7 +112,7 @@ class RunSummary {
     var prefixCacheError: String? = null
 }
 
-/** Progress emitted after each segment call (engine, deduplicated, or contained), for live logcat monitoring. */
+/** Progress emitted after each snapshot call (engine or deduplicated), for live logcat monitoring. */
 data class CallProgress(
     val rowId: Int,
     val snapshotId: String,
@@ -166,11 +166,11 @@ object ExtractionWindow {
 }
 
 /**
- * Extracts held-back UI tree rows, oldest first, until none is left or [run]'s shouldContinue turns
- * false. Applies Tier 1 lossless exact segment deduplication across the run and Tier 2w strict
- * subset containment within bounded 2-minute session windows (up to [MAX_SESSION_ROWS] rows).
- * Each row is flagged with its readings atomically as soon as all its snapshots are resolved, so a
- * stopped run never loses completed rows. See docs/content-extraction.md.
+ * Extracts held-back UI tree rows, oldest day first, until none is left or [run]'s shouldContinue
+ * turns false. Each sampled snapshot makes 0 calls (empty screen) or 1 whole-screen pruned-XML
+ * call, with lossless exact whole-screen deduplication across the run. Each row is flagged with its
+ * readings atomically as soon as all its snapshots are resolved, so a stopped run never loses
+ * completed rows. See docs/content-extraction.md.
  */
 class ExtractionRunner(
     private val config: ContentExtractionConfig,
@@ -193,55 +193,22 @@ class ExtractionRunner(
         const val PHASE_ENGINE = "engine_start"
         const val PHASE_ROW = "row"
         private const val WATCH_INTERVAL_MS = 250L
-        /** bounded LRU cap for lossless exact segment deduplication across rows in one run */
+        /** bounded LRU cap for lossless exact whole-screen deduplication across rows in one run */
         private const val MAX_DEDUPE_CACHE_ENTRIES = 2_000
-        /** Tier 2w session-window bounds: look ahead up to 16 rows (~64 snapshots) within 2 minutes */
+        /** session bounds for daily session sampling */
         const val MAX_SESSION_ROWS = 16
         const val SESSION_GAP_MS = 120_000L
     }
 
-    private class CachedSegment(
+    private class CachedScreen(
         val sourceSnapshotId: String,
-        val sourceSegmentIndex: Int,
-        val parsedItems: List<JsonObject>
-    )
-
-    private class PlannedSegmentEntry(
-        val id: Int,
-        val rowId: Int,
-        val rowAttempt: Int,
-        val snapshot: BatchSnapshot,
-        val call: PlannedCall,
-        val segmentCount: Int,
-        val normalizedLines: Set<String>,
-        val clipCount: Int
-    )
-
-    private class PlannedSnapshot(
-        val snapshot: BatchSnapshot,
-        val plan: ScreenPlan,
-        val entries: List<PlannedSegmentEntry>
-    )
-
-    private class PlannedRow(
-        val row: StoredRow,
-        val attempt: Int,
-        val snapshotsSeen: Int,
-        val snapshotsOfConfiguredApps: Int,
-        val snapshotsSkippedByQuota: Int,
-        val snapshots: List<PlannedSnapshot>
-    )
-
-    private class ResolvedSegment(
-        val record: ExtractionCallRecord,
-        val parsedItems: List<JsonObject>,
-        val succeeded: Boolean
+        val cleanedItems: List<JsonObject>
     )
 
     private val hints = config.packages.associate { it.packageName to it.hint }
 
-    private fun newSegmentCache() = object : LinkedHashMap<String, CachedSegment>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedSegment>?): Boolean =
+    private fun newScreenCache() = object : LinkedHashMap<String, CachedScreen>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedScreen>?): Boolean =
             size > MAX_DEDUPE_CACHE_ENTRIES
     }
 
@@ -285,7 +252,6 @@ class ExtractionRunner(
                 }
             }
             engine = opened
-            // ends a running call when the work is stopped, so the run can finish before Android kills it
             watcher = Thread {
                 try {
                     while (shouldContinue()) Thread.sleep(WATCH_INTERVAL_MS)
@@ -296,7 +262,8 @@ class ExtractionRunner(
             return opened
         }
 
-        val segmentCache = newSegmentCache()
+        val screenCache = newScreenCache()
+        val params = Params()
         try {
             while (true) {
                 if (!shouldContinue()) {
@@ -388,12 +355,12 @@ class ExtractionRunner(
                         break
                     }
                     val remainingRows = store.unhandledRowsByIds(session.rowIds)
-                    if (remainingRows.isEmpty()) continue
-
-                    val plannedWindow = mutableListOf<PlannedRow>()
-                    val p = Params()
-                    var nextSegId = 0
                     for (row in remainingRows) {
+                        if (!shouldContinue()) {
+                            summary.outcome = OUTCOME_STOPPED
+                            stopped = true
+                            break
+                        }
                         val attempt = if (crashedRow?.rowId == row.id) crashedRow.attempts + 1 else 1
                         if (crashedRow?.rowId == row.id) crashedRow = null
 
@@ -428,41 +395,15 @@ class ExtractionRunner(
                             continue
                         }
 
-                        val plannedSnaps = sampled.map { snap ->
-                            val plan = planCalls(toTree(rawNodesFromJson(snap.nodes)), snap.appPackage, hints[snap.appPackage], p)
-                            val entries = plan.calls.map { call ->
-                                val seg = plan.screen.segments[call.segmentIndex]
-                                PlannedSegmentEntry(
-                                    id = nextSegId++,
-                                    rowId = row.id,
-                                    rowAttempt = attempt,
-                                    snapshot = snap,
-                                    call = call,
-                                    segmentCount = plan.calls.size,
-                                    normalizedLines = segmentNormalizedLines(seg, p),
-                                    clipCount = (if (seg.clippedTop) 1 else 0) + (if (seg.clippedBottom) 1 else 0)
-                                )
-                            }
-                            PlannedSnapshot(snap, plan, entries)
+                        val activeEngine = ensureEngine() ?: return summary
+                        anyWorkDone = true
+                        if (!processRow(row, attempt, snaps.size, selected.size, skippedInRow, sampled, params, activeEngine, summary, screenCache, shouldContinue)) {
+                            summary.outcome = OUTCOME_STOPPED
+                            stopped = true
+                            break
                         }
-                        plannedWindow += PlannedRow(
-                            row = row,
-                            attempt = attempt,
-                            snapshotsSeen = snaps.size,
-                            snapshotsOfConfiguredApps = selected.size,
-                            snapshotsSkippedByQuota = skippedInRow,
-                            snapshots = plannedSnaps
-                        )
                     }
-
-                    if (plannedWindow.isEmpty()) continue
-                    val activeEngine = ensureEngine() ?: return summary
-                    anyWorkDone = true
-                    if (!handleSessionWindow(plannedWindow, activeEngine, summary, segmentCache, shouldContinue)) {
-                        summary.outcome = OUTCOME_STOPPED
-                        stopped = true
-                        break
-                    }
+                    if (stopped) break
                 }
                 if (stopped) break
                 dailyPlanStore?.clear()
@@ -476,6 +417,166 @@ class ExtractionRunner(
             }
         }
         return summary
+    }
+
+    private fun processRow(
+        row: StoredRow,
+        attempt: Int,
+        snapshotsSeen: Int,
+        snapshotsOfConfiguredApps: Int,
+        snapshotsSkippedByQuota: Int,
+        sampled: List<BatchSnapshot>,
+        params: Params,
+        engine: ExtractionEngine,
+        summary: RunSummary,
+        screenCache: MutableMap<String, CachedScreen>,
+        shouldContinue: () -> Boolean
+    ): Boolean {
+        val rowStart = System.nanoTime()
+        val callsBefore = summary.calls
+        val dedupedBefore = summary.callsDeduplicated
+        val errorsBefore = summary.callErrors
+        summary.snapshotsSeen += snapshotsSeen
+        summary.snapshotsOfConfiguredApps += snapshotsOfConfiguredApps
+        summary.snapshotsSkippedByQuota += snapshotsSkippedByQuota
+
+        val readings = mutableListOf<LogData>()
+        for (snap in sampled) {
+            if (!shouldContinue()) return false
+            val snapStart = System.nanoTime()
+            val planned = planCall(toTree(rawNodesFromJson(snap.nodes)), snap.appPackage, hints[snap.appPackage], params)
+            val calls = mutableListOf<ExtractionCallRecord>()
+            val items = mutableListOf<JsonObject>()
+
+            if (planned != null) {
+                val cached = screenCache[planned.dedupeKey]
+                if (cached != null) {
+                    summary.callsDeduplicated++
+                    calls += ExtractionCallRecord(
+                        segment = 0,
+                        templateHash = planned.templateHash,
+                        prompt = "",
+                        rawOutput = null,
+                        error = null,
+                        wallMs = 0,
+                        prefillTokens = null,
+                        decodeTokens = null,
+                        prefillTokensPerSecond = null,
+                        decodeTokensPerSecond = null,
+                        timeToFirstTokenSeconds = null,
+                        deduplicatedFromSnapshotId = cached.sourceSnapshotId,
+                        deduplicatedFromSegment = 0,
+                        prefixCached = null
+                    )
+                    items += cached.cleanedItems
+                    onCallFinished(
+                        CallProgress(
+                            rowId = row.id,
+                            snapshotId = snap.snapshotId,
+                            appPackage = snap.appPackage,
+                            segmentIndex = 0,
+                            segmentCount = 1,
+                            deduplicated = true,
+                            prefixCached = false,
+                            wallMs = 0,
+                            prefillTokens = null,
+                            decodeTokens = null,
+                            itemCount = cached.cleanedItems.size,
+                            error = null
+                        )
+                    )
+                } else {
+                    state.write(RunState.Marker(PHASE_ROW, row.id, attempt))
+                    val result = engine.generate(planned.prefix, planned.userMessage)
+                    summary.calls++
+                    if (result.prefixCached) summary.callsPrefixCached++
+                    val (parsed, parseError) = parseItems(result.rawOutput)
+                    val cleaned = parsed.map { cleanupItem(normalizeItem(JsonObject(it + ("_segment" to JsonPrimitive(0))))) }
+                    val error = result.error ?: parseError
+                    if (error != null) {
+                        summary.callErrors++
+                    } else {
+                        screenCache[planned.dedupeKey] = CachedScreen(snap.snapshotId, cleaned)
+                    }
+                    calls += ExtractionCallRecord(
+                        segment = 0,
+                        templateHash = planned.templateHash,
+                        prompt = planned.prompt,
+                        rawOutput = result.rawOutput,
+                        error = error,
+                        wallMs = result.wallMs,
+                        prefillTokens = result.prefillTokens,
+                        decodeTokens = result.decodeTokens,
+                        prefillTokensPerSecond = result.prefillTokensPerSecond,
+                        decodeTokensPerSecond = result.decodeTokensPerSecond,
+                        timeToFirstTokenSeconds = result.timeToFirstTokenSeconds,
+                        prefixCached = result.prefixCached
+                    )
+                    items += cleaned
+                    onCallFinished(
+                        CallProgress(
+                            rowId = row.id,
+                            snapshotId = snap.snapshotId,
+                            appPackage = snap.appPackage,
+                            segmentIndex = 0,
+                            segmentCount = 1,
+                            deduplicated = false,
+                            prefixCached = result.prefixCached,
+                            wallMs = result.wallMs,
+                            prefillTokens = result.prefillTokens,
+                            decodeTokens = result.decodeTokens,
+                            itemCount = cleaned.size,
+                            error = error,
+                            rawOutputPreview = if (error != null) {
+                                result.rawOutput?.take(200)?.replace("\n", "\\n")?.replace("\r", "\\r")
+                            } else {
+                                null
+                            }
+                        )
+                    )
+                }
+            }
+
+            if (!shouldContinue()) return false
+            val kept = postprocess(items)
+            readings += reading(
+                ContentExtractionReading(
+                    runId = runId,
+                    snapshotId = snap.snapshotId,
+                    snapshotTimestamp = snap.timestamp,
+                    appPackage = snap.appPackage,
+                    outcome = "extracted",
+                    modelSha256 = config.model.sha256,
+                    runtime = LiteRtExtractionEngine.RUNTIME,
+                    backend = engine.backend,
+                    rulesVersion = RULES_VERSION,
+                    segmentationMode = SEGMENTATION_MODE_XML,
+                    calls = calls,
+                    items = kept,
+                    droppedItems = items.size - kept.size,
+                    wallMs = (System.nanoTime() - snapStart) / 1_000_000
+                )
+            )
+            summary.snapshotsExtracted++
+        }
+        if (!shouldContinue()) return false
+        store.saveHandled(row.id, readings)
+        summary.rowsHandled++
+        onRowHandled(
+            RowProgress(
+                rowId = row.id,
+                rowsHandled = summary.rowsHandled,
+                remainingRows = store.countUnhandled(),
+                snapshotsSeen = snapshotsSeen,
+                snapshotsExtracted = readings.size,
+                calls = summary.calls - callsBefore,
+                callsDeduplicated = summary.callsDeduplicated - dedupedBefore,
+                callsContained = 0,
+                callErrors = summary.callErrors - errorsBefore,
+                wallMs = (System.nanoTime() - rowStart) / 1_000_000
+            )
+        )
+        return true
     }
 
     private fun hasPendingRows(plan: DailySamplingPlan): Boolean {
@@ -503,272 +604,6 @@ class ExtractionRunner(
         dailyPlanStore?.clear()
         state.clear()
         return summary
-    }
-
-    /** false when the run was stopped before the window finished; completed rows are already saved */
-    private fun handleSessionWindow(
-        window: List<PlannedRow>,
-        engine: ExtractionEngine,
-        summary: RunSummary,
-        segmentCache: MutableMap<String, CachedSegment>,
-        shouldContinue: () -> Boolean
-    ): Boolean {
-        val allEntries = window.flatMap { pr -> pr.snapshots.flatMap { it.entries } }
-        val entryById = allEntries.associateBy { it.id }
-        val candidates = allEntries.map { e ->
-            SegmentCandidate(
-                id = e.id,
-                appPackage = e.snapshot.appPackage,
-                templateHash = e.call.templateHash,
-                dedupeKey = e.call.dedupeKey,
-                timestamp = e.snapshot.timestamp,
-                clipCount = e.clipCount,
-                normalizedLines = e.normalizedLines
-            )
-        }
-        val containedBy = planSessionContainment(candidates)
-        val resolvedById = HashMap<Int, ResolvedSegment>()
-        val forwardResolved = HashMap<Int, ResolvedSegment>()
-
-        for (plannedRow in window) {
-            if (!shouldContinue()) return false
-            val rowStart = System.nanoTime()
-            val callsBefore = summary.calls
-            val dedupedBefore = summary.callsDeduplicated
-            val containedBefore = summary.callsContained
-            val errorsBefore = summary.callErrors
-            summary.snapshotsSeen += plannedRow.snapshotsSeen
-            summary.snapshotsOfConfiguredApps += plannedRow.snapshotsOfConfiguredApps
-            summary.snapshotsSkippedByQuota += plannedRow.snapshotsSkippedByQuota
-
-            val readings = mutableListOf<LogData>()
-            for (plannedSnap in plannedRow.snapshots) {
-                if (!shouldContinue()) return false
-                val snapStart = System.nanoTime()
-                val items = mutableListOf<JsonObject>()
-                val calls = mutableListOf<ExtractionCallRecord>()
-                for (entry in plannedSnap.entries) {
-                    if (!shouldContinue()) return false
-                    val existing = forwardResolved.remove(entry.id)
-                    if (existing != null) {
-                        existing.parsedItems.forEach {
-                            items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
-                        }
-                        calls += existing.record
-                        continue
-                    }
-
-                    // Tier 1 exact lossless hit takes precedence over Tier 2w containment
-                    val exactCached = if (entry.call.dedupeKey.isNotEmpty()) segmentCache[entry.call.dedupeKey] else null
-                    if (exactCached != null) {
-                        val res = recordTier1Hit(entry, exactCached, summary)
-                        resolvedById[entry.id] = res
-                        res.parsedItems.forEach {
-                            items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
-                        }
-                        calls += res.record
-                        continue
-                    }
-
-                    // Tier 2w strict subset containment within the 2-minute session window
-                    val supId = containedBy[entry.id]
-                    if (supId != null) {
-                        val supEntry = entryById.getValue(supId)
-                        val supRes = resolvedById[supId] ?: executeSegment(supEntry, engine, summary, segmentCache).also {
-                            resolvedById[supId] = it
-                            forwardResolved[supId] = it
-                        }
-                        if (!shouldContinue()) return false
-                        if (supRes.succeeded && postprocess(supRes.parsedItems).isNotEmpty()) {
-                            summary.callsContained++
-                            calls += ExtractionCallRecord(
-                                segment = entry.call.segmentIndex,
-                                templateHash = entry.call.templateHash,
-                                prompt = "",
-                                rawOutput = null,
-                                error = null,
-                                wallMs = 0,
-                                prefillTokens = null,
-                                decodeTokens = null,
-                                prefillTokensPerSecond = null,
-                                decodeTokensPerSecond = null,
-                                timeToFirstTokenSeconds = null,
-                                containedInSnapshotId = supEntry.snapshot.snapshotId,
-                                containedInSegment = supEntry.call.segmentIndex,
-                                prefixCached = null
-                            )
-                            onCallFinished(
-                                CallProgress(
-                                    rowId = entry.rowId,
-                                    snapshotId = entry.snapshot.snapshotId,
-                                    appPackage = entry.snapshot.appPackage,
-                                    segmentIndex = entry.call.segmentIndex,
-                                    segmentCount = entry.segmentCount,
-                                    deduplicated = false,
-                                    prefixCached = false,
-                                    wallMs = 0,
-                                    prefillTokens = null,
-                                    decodeTokens = null,
-                                    itemCount = 0,
-                                    error = null,
-                                    containedInSnapshotId = supEntry.snapshot.snapshotId,
-                                    containedInSegment = supEntry.call.segmentIndex
-                                )
-                            )
-                            continue
-                        }
-                    }
-
-                    val res = executeSegment(entry, engine, summary, segmentCache)
-                    resolvedById[entry.id] = res
-                    res.parsedItems.forEach {
-                        items += JsonObject(it + ("_segment" to JsonPrimitive(entry.call.segmentIndex)))
-                    }
-                    calls += res.record
-                }
-                val kept = postprocess(items)
-                readings += reading(
-                    ContentExtractionReading(
-                        runId = runId,
-                        snapshotId = plannedSnap.snapshot.snapshotId,
-                        snapshotTimestamp = plannedSnap.snapshot.timestamp,
-                        appPackage = plannedSnap.snapshot.appPackage,
-                        outcome = "extracted",
-                        modelSha256 = config.model.sha256,
-                        runtime = LiteRtExtractionEngine.RUNTIME,
-                        backend = engine.backend,
-                        rulesVersion = RULES_VERSION,
-                        segmentationMode = plannedSnap.plan.screen.mode.harnessName,
-                        calls = calls,
-                        items = kept,
-                        droppedItems = items.size - kept.size,
-                        wallMs = (System.nanoTime() - snapStart) / 1_000_000
-                    )
-                )
-                summary.snapshotsExtracted++
-            }
-            if (!shouldContinue()) return false
-            store.saveHandled(plannedRow.row.id, readings)
-            summary.rowsHandled++
-            onRowHandled(
-                RowProgress(
-                    rowId = plannedRow.row.id,
-                    rowsHandled = summary.rowsHandled,
-                    remainingRows = store.countUnhandled(),
-                    snapshotsSeen = plannedRow.snapshotsSeen,
-                    snapshotsExtracted = readings.size,
-                    calls = summary.calls - callsBefore,
-                    callsDeduplicated = summary.callsDeduplicated - dedupedBefore,
-                    callsContained = summary.callsContained - containedBefore,
-                    callErrors = summary.callErrors - errorsBefore,
-                    wallMs = (System.nanoTime() - rowStart) / 1_000_000
-                )
-            )
-        }
-        return true
-    }
-
-    private fun recordTier1Hit(
-        entry: PlannedSegmentEntry,
-        cached: CachedSegment,
-        summary: RunSummary
-    ): ResolvedSegment {
-        summary.callsDeduplicated++
-        val record = ExtractionCallRecord(
-            segment = entry.call.segmentIndex,
-            templateHash = entry.call.templateHash,
-            prompt = "",
-            rawOutput = null,
-            error = null,
-            wallMs = 0,
-            prefillTokens = null,
-            decodeTokens = null,
-            prefillTokensPerSecond = null,
-            decodeTokensPerSecond = null,
-            timeToFirstTokenSeconds = null,
-            deduplicatedFromSnapshotId = cached.sourceSnapshotId,
-            deduplicatedFromSegment = cached.sourceSegmentIndex,
-            prefixCached = null
-        )
-        onCallFinished(
-            CallProgress(
-                rowId = entry.rowId,
-                snapshotId = entry.snapshot.snapshotId,
-                appPackage = entry.snapshot.appPackage,
-                segmentIndex = entry.call.segmentIndex,
-                segmentCount = entry.segmentCount,
-                deduplicated = true,
-                prefixCached = false,
-                wallMs = 0,
-                prefillTokens = null,
-                decodeTokens = null,
-                itemCount = cached.parsedItems.size,
-                error = null
-            )
-        )
-        return ResolvedSegment(record, cached.parsedItems, succeeded = true)
-    }
-
-    private fun executeSegment(
-        entry: PlannedSegmentEntry,
-        engine: ExtractionEngine,
-        summary: RunSummary,
-        segmentCache: MutableMap<String, CachedSegment>
-    ): ResolvedSegment {
-        val exactCached = if (entry.call.dedupeKey.isNotEmpty()) segmentCache[entry.call.dedupeKey] else null
-        if (exactCached != null) return recordTier1Hit(entry, exactCached, summary)
-
-        state.write(RunState.Marker(PHASE_ROW, entry.rowId, entry.rowAttempt))
-        val result = if (entry.call.prefix.isNotEmpty()) {
-            engine.generate(entry.call.prefix, entry.call.userMessage)
-        } else {
-            engine.generate(entry.call.prompt)
-        }
-        summary.calls++
-        if (result.prefixCached) summary.callsPrefixCached++
-        val (parsed, parseError) = parseItems(result.rawOutput)
-        val error = result.error ?: parseError
-        if (error != null) {
-            summary.callErrors++
-        } else if (entry.call.dedupeKey.isNotEmpty()) {
-            segmentCache[entry.call.dedupeKey] = CachedSegment(entry.snapshot.snapshotId, entry.call.segmentIndex, parsed)
-        }
-        val record = ExtractionCallRecord(
-            segment = entry.call.segmentIndex,
-            templateHash = entry.call.templateHash,
-            prompt = entry.call.prompt,
-            rawOutput = result.rawOutput,
-            error = error,
-            wallMs = result.wallMs,
-            prefillTokens = result.prefillTokens,
-            decodeTokens = result.decodeTokens,
-            prefillTokensPerSecond = result.prefillTokensPerSecond,
-            decodeTokensPerSecond = result.decodeTokensPerSecond,
-            timeToFirstTokenSeconds = result.timeToFirstTokenSeconds,
-            prefixCached = result.prefixCached
-        )
-        onCallFinished(
-            CallProgress(
-                rowId = entry.rowId,
-                snapshotId = entry.snapshot.snapshotId,
-                appPackage = entry.snapshot.appPackage,
-                segmentIndex = entry.call.segmentIndex,
-                segmentCount = entry.segmentCount,
-                deduplicated = false,
-                prefixCached = result.prefixCached,
-                wallMs = result.wallMs,
-                prefillTokens = result.prefillTokens,
-                decodeTokens = result.decodeTokens,
-                itemCount = parsed.size,
-                error = error,
-                rawOutputPreview = if (error != null) {
-                    result.rawOutput?.take(200)?.replace("\n", "\\n")?.replace("\r", "\\r")
-                } else {
-                    null
-                }
-            )
-        )
-        return ResolvedSegment(record, parsed, succeeded = error == null)
     }
 
     private fun crashedReading(snapshot: BatchSnapshot) = reading(

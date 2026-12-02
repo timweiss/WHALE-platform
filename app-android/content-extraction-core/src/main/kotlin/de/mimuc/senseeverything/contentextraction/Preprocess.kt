@@ -1,25 +1,18 @@
 package de.mimuc.senseeverything.contentextraction
 
-import java.math.BigDecimal
-import java.math.RoundingMode
+import kotlin.math.abs
 
 /*
- * Port of preprocess.py: label cleaning, main container, rows, flattening. App-agnostic.
- *
- * Three Python semantics are reproduced explicitly, since the Kotlin/Java defaults differ:
- * - Python's \s and str.strip() use str.isspace() (29 code points incl. U+00A0); Java's \s is ASCII only.
- * - Python's \w is every Unicode letter and number plus "_"; Java's \w is ASCII only.
- * - Python's len() counts code points; Kotlin's length counts UTF-16 units (an emoji is 2).
+ * App-agnostic accessibility-tree preprocessing: Unicode-aware whitespace cleaning,
+ * word-boundary substring deduplication, main-container selection, and overlap-based reading order.
  */
 
-/** Exactly the characters for which Python's str.isspace() is true (checked against CPython 3.14). */
 internal fun isPythonWhitespace(c: Char): Boolean = when (c.code) {
     in 0x09..0x0d, in 0x1c..0x20, 0x85, 0xa0, 0x1680, in 0x2000..0x200a,
     0x2028, 0x2029, 0x202f, 0x205f, 0x3000 -> true
     else -> false
 }
 
-/** Python's \w for str patterns: Unicode categories L* and N*, plus "_". */
 internal fun isPythonWordChar(codePoint: Int): Boolean {
     if (codePoint == '_'.code) return true
     return when (Character.getType(codePoint).toByte()) {
@@ -30,7 +23,7 @@ internal fun isPythonWordChar(codePoint: Int): Boolean {
     }
 }
 
-/** `re.sub(r"\s+", " ", s).strip()`, null when nothing is left. */
+/** Collapses all Unicode whitespace (incl. NBSP) to single spaces and trims; null if empty. */
 fun clean(s: String?): String? {
     if (s == null) return null
     val out = StringBuilder(s.length)
@@ -39,7 +32,6 @@ fun clean(s: String?): String? {
         if (isPythonWhitespace(c)) {
             pendingSpace = true
         } else {
-            // a run of whitespace becomes one space; leading and trailing runs vanish (strip)
             if (pendingSpace && out.isNotEmpty()) out.append(' ')
             pendingSpace = false
             out.append(c)
@@ -48,7 +40,6 @@ fun clean(s: String?): String? {
     return if (out.isEmpty()) null else out.toString()
 }
 
-/** Stack-based pre-order walk in the harness's order (last child first); `max` ties depend on it. */
 fun iterNodes(node: Node): Sequence<Node> = sequence {
     val stack = ArrayDeque<Node>()
     stack.addLast(node)
@@ -59,23 +50,47 @@ fun iterNodes(node: Node): Sequence<Node> = sequence {
     }
 }
 
-/**
- * Python's round(v, 2): the exact binary value rounded half-even to two decimals, then the nearest
- * double. Parsing the decimal string keeps the last step correctly rounded on every runtime.
- */
-internal fun round2(v: Double): Double =
-    BigDecimal(v).setScale(2, RoundingMode.HALF_EVEN).toPlainString().toDouble()
-
-/** Python float comparison: -0.0 == 0.0, unlike Double.compareTo. */
 internal fun pyCompare(a: Double, b: Double): Int = if (a < b) -1 else if (a > b) 1 else 0
 
-/** Sorted by the harness's reading key (round(y, 2), x); stable, like Python's sort. */
-fun sortedReading(nodes: List<Node>): List<Node> =
-    nodes.map { it to round2(it.y) }
-        .sortedWith { (a, ay), (b, by) -> pyCompare(ay, by).takeIf { it != 0 } ?: pyCompare(a.x, b.x) }
-        .map { it.first }
+/**
+ * Overlap-based reading order: groups sibling nodes whose vertical spans overlap by at least
+ * [sameLineOverlap] of the smaller height into visual rows, then orders rows top-to-bottom and
+ * items left-to-right within each row.
+ */
+fun sortedReadingOverlap(nodes: List<Node>, sameLineOverlap: Double = 0.5): List<Node> {
+    if (nodes.size <= 1) return nodes
+    val byTop = nodes.sortedWith { a, b -> pyCompare(a.y, b.y).takeIf { it != 0 } ?: pyCompare(a.x, b.x) }
+    val bands = mutableListOf<MutableList<Node>>()
+    val bandY = mutableListOf<Double>()
+    val bandBottom = mutableListOf<Double>()
 
-/** Python's max(..., key=...): the first element with the largest key, compared with ">". */
+    for (n in byTop) {
+        var placed = false
+        for (i in bands.indices) {
+            val top = bandY[i]
+            val bot = bandBottom[i]
+            val minH = minOf(bot - top, n.h)
+            val overlap = minOf(bot, n.bottom) - maxOf(top, n.y)
+            val sameRow = if (minH <= 0.0) abs(n.y - top) <= 0.005 else overlap >= sameLineOverlap * minH
+            if (sameRow) {
+                bands[i].add(n)
+                bandY[i] = minOf(top, n.y)
+                bandBottom[i] = maxOf(bot, n.bottom)
+                placed = true
+                break
+            }
+        }
+        if (!placed) {
+            bands.add(mutableListOf(n))
+            bandY.add(n.y)
+            bandBottom.add(n.bottom)
+        }
+    }
+    return bands.flatMap { band ->
+        band.sortedWith { a, b -> pyCompare(a.x, b.x).takeIf { it != 0 } ?: pyCompare(a.y, b.y) }
+    }
+}
+
 private fun firstMaxBy(nodes: List<Node>, key: (Node) -> Double): Node {
     var best = nodes.first()
     var bestKey = key(best)
@@ -90,9 +105,8 @@ private fun firstMaxBy(nodes: List<Node>, key: (Node) -> Double): Node {
 }
 
 /**
- * Largest scrollable, then repeatedly the largest nested scrollable that still covers >= nestRatio
- * of it (an outer tab pager wrapping the actual feed/reel pager). Without any scrollable the whole
- * screen is content.
+ * Largest scrollable, then repeatedly the largest nested scrollable covering >= nestRatio of it.
+ * Without any scrollable, the whole screen is content.
  */
 fun findMainContainer(root: Node, p: Params): Node {
     val scrollables = iterNodes(root).filter { it.scrollable }.toList()
@@ -108,20 +122,15 @@ fun findMainContainer(root: Node, p: Params): Node {
     }
 }
 
-/**
- * Direct children of the main container, in reading order. A ScrollView always has exactly one
- * child holding the real rows, so that one is unwrapped. Other single-child containers are NOT
- * unwrapped: a pager page is one item, and its children are parts of that item.
- */
+/** Direct children of [main] in overlap reading order, unwrapping a single-child SCROLL wrapper. */
 fun contentRows(main: Node, p: Params): List<Node> {
     var rows: List<Node> = main.children
     if (p.unwrapScroll && main.type == "SCROLL" && rows.size == 1) {
         rows = rows[0].children
     }
-    return sortedReading(rows)
+    return sortedReadingOverlap(rows, p.sameLineOverlap)
 }
 
-/** `re.search(r"(?<!\w)" + re.escape(s) + r"(?!\w)", h)` for any haystack, with code-point boundaries. */
 internal fun contained(s: String, haystacks: List<String>, p: Params): Boolean {
     if (s.codePointCount(0, s.length) < p.minDedupeLen) return false
     return haystacks.any { h ->
@@ -138,11 +147,7 @@ internal fun contained(s: String, haystacks: List<String>, p: Params): Boolean {
     }
 }
 
-/**
- * Cleaned (text, desc). desc equal to text is dropped. With substring dedupe, visible text is only
- * dropped when an ancestor's *visible text* contains it (never in favour of an a11y summary); desc is
- * dropped when any ancestor label contains it.
- */
+/** Cleaned (text, desc); drops desc == text and ancestor-contained duplicates. */
 fun nodeLabel(n: Node, ancText: List<String>, ancAny: List<String>, p: Params): Pair<String?, String?> {
     var text = clean(n.text)
     var desc = clean(n.desc)
@@ -152,32 +157,6 @@ fun nodeLabel(n: Node, ancText: List<String>, ancAny: List<String>, p: Params): 
         if (desc != null && contained(desc, ancAny, p)) desc = null
     }
     return text to desc
-}
-
-/**
- * Flatten a subtree into entries: nodes without text/desc vanish (which also collapses single-child
- * chains); siblings are visited in reading order. [skip] holds ids of subtrees to exclude.
- */
-fun collectEntries(
-    node: Node,
-    p: Params,
-    out: MutableList<Entry>,
-    skip: Set<Int> = emptySet(),
-    ancText: List<String> = emptyList(),
-    ancAny: List<String> = emptyList()
-) {
-    if (node.id in skip) return
-    val (text, desc) = nodeLabel(node, ancText, ancAny, p)
-    if (text != null || desc != null) {
-        out.add(Entry(text, desc, node.x, node.y, node.w, node.h))
-    }
-    val rawText = clean(node.text)
-    val rawDesc = clean(node.desc)
-    val childAncText = if (rawText != null) ancText + rawText else ancText
-    val childAncAny = ancAny + listOfNotNull(rawText, rawDesc)
-    for (c in sortedReading(node.children)) {
-        collectEntries(c, p, out, skip, childAncText, childAncAny)
-    }
 }
 
 fun hasLabel(node: Node): Boolean = iterNodes(node).any { clean(it.text) != null || clean(it.desc) != null }
