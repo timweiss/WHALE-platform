@@ -12,6 +12,7 @@ import androidx.work.WorkerFactory;
 
 import com.android.volley.Request;
 import com.android.volley.RequestQueue;
+import com.android.volley.toolbox.HurlStack;
 import com.android.volley.toolbox.Volley;
 
 import javax.inject.Inject;
@@ -19,6 +20,7 @@ import javax.inject.Inject;
 import androidx.room.Room;
 
 import dagger.hilt.android.HiltAndroidApp;
+import de.mimuc.senseeverything.api.PqcTlsSocketFactory;
 import de.mimuc.senseeverything.db.AppDatabase;
 import de.mimuc.senseeverything.logging.ProcessDiagnostics;
 import de.mimuc.senseeverything.service.esm.EsmHandler;
@@ -81,7 +83,10 @@ public class SEApplicationController extends Application implements Configuratio
      */
     public RequestQueue getRequestQueue() {
         if (mRequestQueue == null) {
-            mRequestQueue = Volley.newRequestQueue(getApplicationContext());
+            mRequestQueue = Volley.newRequestQueue(
+                    getApplicationContext(),
+                    new HurlStack(null, PqcTlsSocketFactory.create())
+            );
         }
         return mRequestQueue;
     }

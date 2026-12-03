@@ -50,3 +50,16 @@
 # disable obfuscation: allows for readable stack traces when crashes and exceptions are logged
 -dontobfuscate
 -keepattributes SourceFile,LineNumberTable
+
+# Conscrypt (bundled BoringSSL provider for hybrid post-quantum TLS 1.3)
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-dontnote libcore.io.Libcore
+-dontnote org.apache.harmony.xnet.provider.jsse.OpenSSLRSAPrivateKey
+-dontnote org.apache.harmony.security.utils.AlgNameMapper
+-dontnote sun.security.x509.AlgorithmId
+-dontwarn android.util.StatsEvent
+-dontwarn dalvik.system.BlockGuard**
+-dontwarn dalvik.system.CloseGuard
+-dontwarn com.android.org.conscrypt.**
+-dontwarn org.apache.harmony.xnet.provider.jsse.**

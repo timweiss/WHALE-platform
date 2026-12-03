@@ -7,6 +7,7 @@ import com.android.volley.Request
 import com.android.volley.RequestQueue
 import com.android.volley.Response
 import com.android.volley.toolbox.HttpHeaderParser
+import com.android.volley.toolbox.HurlStack
 import com.android.volley.toolbox.StringRequest
 import com.android.volley.toolbox.Volley
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -18,7 +19,10 @@ import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 
 class ApiClient private constructor(context: Context) {
-    private val requestQueue: RequestQueue = Volley.newRequestQueue(context.applicationContext)
+    private val requestQueue: RequestQueue = Volley.newRequestQueue(
+        context.applicationContext,
+        HurlStack(null, PqcTlsSocketFactory.create())
+    )
 
     companion object {
         @Volatile
