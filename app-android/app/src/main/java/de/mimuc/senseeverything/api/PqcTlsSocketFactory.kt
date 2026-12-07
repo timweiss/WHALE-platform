@@ -12,18 +12,25 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 
 /**
- * Strict post-quantum hybrid TLS 1.3 SSLSocketFactory backed by bundled Conscrypt (BoringSSL).
+ * Post-quantum hybrid TLS SSLSocketFactory backed by bundled Conscrypt (BoringSSL).
  *
- * Enforces BSI TR-02102-2 / RFC 10024 hybrid key exchange (X25519MLKEM768) over TLS 1.3 only,
- * rejecting any downgrade to TLS 1.2 or purely classical key agreement.
+ * Prefers BSI TR-02102-2 / RFC 10024 hybrid key exchange (X25519MLKEM768) over TLS 1.3,
+ * while keeping classical key exchange and TLS 1.2 as fallback so the app can roll out
+ * independently of the server's PQC upgrade. Once the server enforces strict PQC TLS 1.3,
+ * connections automatically negotiate X25519MLKEM768.
  */
 class PqcTlsSocketFactory internal constructor(
     private val delegate: SSLSocketFactory
 ) : SSLSocketFactory() {
 
     companion object {
-        val REQUIRED_PROTOCOLS: Array<String> = arrayOf("TLSv1.3")
-        val REQUIRED_NAMED_GROUPS: Array<String> = arrayOf("X25519MLKEM768")
+        val ENABLED_PROTOCOLS: Array<String> = arrayOf("TLSv1.3", "TLSv1.2")
+        val PREFERRED_NAMED_GROUPS: Array<String> = arrayOf(
+            "X25519MLKEM768",
+            "X25519",
+            "secp256r1",
+            "secp384r1"
+        )
 
         private val conscryptProvider: Provider by lazy { Conscrypt.newProvider() }
 
@@ -31,7 +38,7 @@ class PqcTlsSocketFactory internal constructor(
         @JvmOverloads
         fun create(trustManagers: Array<TrustManager>? = null): SSLSocketFactory {
             val resolvedTrustManagers = trustManagers ?: defaultTrustManagers()
-            val sslContext = SSLContext.getInstance("TLSv1.3", conscryptProvider)
+            val sslContext = SSLContext.getInstance("TLS", conscryptProvider)
             sslContext.init(null, resolvedTrustManagers, null)
             return PqcTlsSocketFactory(sslContext.socketFactory)
         }
@@ -70,8 +77,8 @@ class PqcTlsSocketFactory internal constructor(
 
     private fun configure(socket: Socket): Socket {
         if (socket is SSLSocket) {
-            socket.enabledProtocols = REQUIRED_PROTOCOLS
-            Conscrypt.setNamedGroups(socket, REQUIRED_NAMED_GROUPS)
+            socket.enabledProtocols = ENABLED_PROTOCOLS
+            Conscrypt.setNamedGroups(socket, PREFERRED_NAMED_GROUPS)
         }
         return socket
     }

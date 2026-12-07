@@ -3,7 +3,6 @@ package de.mimuc.senseeverything.api
 import org.conscrypt.Conscrypt
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
@@ -12,7 +11,6 @@ import java.security.KeyStore
 import java.util.concurrent.Executors
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
@@ -73,15 +71,10 @@ class PqcTlsSocketFactoryTest {
     private fun withTestServer(
         protocols: Array<String>,
         namedGroups: Array<String>?,
-        cipherSuites: Array<String>? = null,
-        expectSuccess: Boolean = false,
         block: (port: Int) -> Unit
     ) {
         val serverSocket = (createServerContext().serverSocketFactory.createServerSocket(0) as SSLServerSocket).apply {
             enabledProtocols = protocols
-            if (cipherSuites != null) {
-                enabledCipherSuites = cipherSuites
-            }
         }
         val executor = Executors.newSingleThreadExecutor()
         val serverFuture = executor.submit {
@@ -93,9 +86,7 @@ class PqcTlsSocketFactoryTest {
                     peer.startHandshake()
                 }
             } catch (e: Exception) {
-                if (expectSuccess) {
-                    e.printStackTrace()
-                }
+                e.printStackTrace()
             }
         }
         try {
@@ -108,22 +99,21 @@ class PqcTlsSocketFactoryTest {
     }
 
     @Test
-    fun configuredSocketEnforcesTls13Only() {
+    fun configuredSocketEnablesTls13WithTls12Fallback() {
         val factory = PqcTlsSocketFactory.create(testTrustManagers())
         (factory.createSocket() as SSLSocket).use { socket ->
-            assertArrayEquals(arrayOf("TLSv1.3"), socket.enabledProtocols)
+            assertArrayEquals(arrayOf("TLSv1.3", "TLSv1.2"), socket.enabledProtocols)
             assertTrue(Conscrypt.isConscrypt(socket))
         }
     }
 
     @Test
-    fun negotiatesBsiHybridX25519Mlkem768OverTls13() {
+    fun negotiatesBsiHybridX25519Mlkem768AgainstStrictPqcServer() {
         val factory = PqcTlsSocketFactory.create(testTrustManagers())
 
         withTestServer(
             protocols = arrayOf("TLSv1.3"),
-            namedGroups = arrayOf("X25519MLKEM768"),
-            expectSuccess = true
+            namedGroups = arrayOf("X25519MLKEM768")
         ) { port ->
             (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
                 client.startHandshake()
@@ -134,33 +124,48 @@ class PqcTlsSocketFactoryTest {
     }
 
     @Test
-    fun rejectsClassicalOnlyTls13Server() {
+    fun prefersBsiHybridX25519Mlkem768WhenServerSupportsBoth() {
+        val factory = PqcTlsSocketFactory.create(testTrustManagers())
+
+        withTestServer(
+            protocols = arrayOf("TLSv1.3", "TLSv1.2"),
+            namedGroups = arrayOf("X25519MLKEM768", "X25519", "secp256r1")
+        ) { port ->
+            (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
+                client.startHandshake()
+                assertEquals("TLSv1.3", client.session.protocol)
+                assertEquals("X25519MLKEM768", Conscrypt.getGroupName(client))
+            }
+        }
+    }
+
+    @Test
+    fun fallsBackToClassicalTls13Server() {
         val factory = PqcTlsSocketFactory.create(testTrustManagers())
 
         withTestServer(
             protocols = arrayOf("TLSv1.3"),
             namedGroups = arrayOf("X25519", "secp256r1")
         ) { port ->
-            assertThrows(SSLHandshakeException::class.java) {
-                (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
-                    client.startHandshake()
-                }
+            (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
+                client.startHandshake()
+                assertEquals("TLSv1.3", client.session.protocol)
+                assertEquals("X25519", Conscrypt.getGroupName(client))
             }
         }
     }
 
     @Test
-    fun rejectsTls12OnlyServer() {
+    fun fallsBackToTls12Server() {
         val factory = PqcTlsSocketFactory.create(testTrustManagers())
 
         withTestServer(
             protocols = arrayOf("TLSv1.2"),
             namedGroups = null
         ) { port ->
-            assertThrows(SSLHandshakeException::class.java) {
-                (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
-                    client.startHandshake()
-                }
+            (factory.createSocket("127.0.0.1", port) as SSLSocket).use { client ->
+                client.startHandshake()
+                assertEquals("TLSv1.2", client.session.protocol)
             }
         }
     }
