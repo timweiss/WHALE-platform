@@ -45,7 +45,11 @@ mkdir -p "$OUT_DIR"
 
 for source in "${SOURCES[@]}"; do
   echo "==> $source"
-  ./gradlew --quiet assembleProdRelease -PenrolmentSource="$source"
+  # AUTO_ENROLMENT_SOURCE is a compile-time constant that kotlinc inlines into its
+  # call sites. Incremental Kotlin compilation does not recompile those call sites
+  # when only BuildConfig.java changes, so without this flag every APK after the
+  # first keeps the previous source (this shipped in 1.0.46).
+  ./gradlew --quiet assembleProdRelease -Pkotlin.incremental=false -PenrolmentSource="$source"
 
   unsigned=app/build/outputs/apk/prod/release/app-prod-release-unsigned.apk
   target="$OUT_DIR/whale-$VERSION_NAME-$source.apk"
@@ -56,6 +60,15 @@ for source in "${SOURCES[@]}"; do
     --v4-signing-enabled false \
     --out "$target" "$target.aligned"
   rm "$target.aligned"
+
+  # Fail unless the source string is actually in the APK's dex code. grep without
+  # -q so it drains the pipe (with pipefail, an early grep exit would fail the
+  # pipeline via SIGPIPE in strings).
+  if ! unzip -p "$target" 'classes*.dex' | strings | grep -Fx "$source" >/dev/null; then
+    echo "verification failed: '$source' not found in $target" >&2
+    rm "$target"
+    exit 1
+  fi
 
   cp app/build/outputs/mapping/prodRelease/mapping.txt "$OUT_DIR/mapping-$source.txt"
 done
